@@ -46,7 +46,7 @@ defmodule HiraethWeb.CatalogPageController do
       book ->
         related = PublicCatalog.more_from_publisher(book, 4)
 
-        cached_page(conn, {:book, slug}, 300, fn ->
+        cached_page(conn, {:book, slug}, 60, fn ->
           render_page(:book,
             page_title: book.title,
             book: book,

@@ -116,11 +116,8 @@ defmodule Hiraeth.Catalog.PublicWorks do
       end
 
     query
-    |> order_by([work],
-      desc: work.has_cover,
-      desc_nulls_last: work.newest_sort,
-      asc: work.title_sort
-    )
+    |> order_by([work], desc: work.has_cover)
+    |> order_by([work], fragment("random()"))
     |> limit(^limit)
     |> Repo.all()
     |> Enum.map(&decode!/1)
