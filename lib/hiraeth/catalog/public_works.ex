@@ -514,6 +514,8 @@ defmodule Hiraeth.Catalog.PublicWorks do
   defp order_for(query, "recently_added"),
     do: order_by(query, desc_nulls_last: :imported_sort, asc: :title_sort, asc: :slug)
 
+  defp order_for(query, "random"), do: order_by(query, fragment("random()"))
+
   defp order_for(query, _newest),
     do: order_by(query, desc_nulls_last: :newest_sort, asc: :title_sort, asc: :slug)
 
@@ -543,7 +545,10 @@ defmodule Hiraeth.Catalog.PublicWorks do
     end
   end
 
-  defp normalize_sort(sort) when sort in ["newest", "title", "author", "recently_added"], do: sort
+  defp normalize_sort(sort)
+       when sort in ["newest", "title", "author", "recently_added", "random"],
+       do: sort
+
   defp normalize_sort(_sort), do: "newest"
 
   defp decode!(%PublicWork{payload: payload}), do: decode_payload!(payload)

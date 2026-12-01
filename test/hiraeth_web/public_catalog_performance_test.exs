@@ -165,7 +165,7 @@ defmodule HiraethWeb.PublicCatalogPerformanceTest do
     assert Enum.map(translators, & &1.slug) == [filters.contributor]
     assert hd(book.formats).format == "paperback"
 
-    for sort <- ~w(newest title author recently_added) do
+    for sort <- ~w(newest title author recently_added random) do
       page = PublicCatalog.book_page(%{filters | sort: sort}, 1)
 
       assert page.total_count == 1

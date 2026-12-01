@@ -202,7 +202,7 @@ function renderResults(query, books, side) {
 
   if (!query) {
     if (books.length) {
-      fragment.append(group("Recently added", books.map(bookRow)));
+      fragment.append(group("From the catalogue", books.map(bookRow)));
     } else {
       fragment.append(
         element("p", "sb-results__empty", "No books are available in the catalogue yet.")
@@ -279,7 +279,7 @@ async function runSearch(value) {
   if (query) {
     params.set("q", query);
   } else {
-    params.set("sort", "recently_added");
+    params.set("sort", "random");
   }
 
   try {

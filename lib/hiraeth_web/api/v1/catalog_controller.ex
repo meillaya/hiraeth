@@ -19,7 +19,7 @@ defmodule HiraethWeb.Api.V1.CatalogController do
   @default_page_size 24
   @max_page_size 100
   @max_page 10_000
-  @sort_values ~w(newest title author recently_added)
+  @sort_values ~w(newest title author recently_added random)
   @role_values ~w(author translator)
   @book_filter_keys ~w(q publisher role contributor format language subject series year sort)
 
