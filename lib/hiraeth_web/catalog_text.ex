@@ -9,6 +9,8 @@ defmodule HiraethWeb.CatalogText do
   """
 
   @shortcode ~r/\[\/?[a-zA-Z][^\]]*\]/
+  # Some publisher CMS exports leave typographic pilcrows between paragraphs.
+  @pilcrow ~r/\s*¶\s*/u
   @tag ~r/<[^>]*>/u
   @entity ~r/&(?:#(x?)([0-9A-Fa-f]+)|([a-zA-Z][a-zA-Z0-9]+));/
   @known_entities %{
@@ -46,6 +48,7 @@ defmodule HiraethWeb.CatalogText do
       text
       |> String.replace(@shortcode, " ")
       |> String.replace(@tag, " ")
+      |> String.replace(@pilcrow, " ")
       |> decode_entities()
       |> String.replace(~r/\s+/u, " ")
       |> String.trim()
