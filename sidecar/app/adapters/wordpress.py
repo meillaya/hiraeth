@@ -584,6 +584,16 @@ def _post_to_record(
     return record
 
 
+def _json_list(response: httpx.Response) -> list[Any] | None:
+    """Return a JSON list body, or None when the host served something else."""
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+
+    return body if isinstance(body, list) else None
+
+
 async def _fetch_taxonomy(
     client: httpx.AsyncClient, endpoint: str, taxonomy: str, max_bytes: int
 ) -> dict[int, ImprintTerm]:
@@ -593,15 +603,25 @@ async def _fetch_taxonomy(
     response.raise_for_status()
     if len(response.content) > max_bytes:
         return {}
-    body = response.json()
-    return _imprint_terms(body if isinstance(body, list) else [])
+    body = _json_list(response)
+    # Some hosts answer the taxonomy route with a bot-challenge page while the
+    # post route still works; imprint filtering is optional, so skip it.
+    if body is None:
+        return {}
+    return _imprint_terms(body)
 
 
 async def _fetch_detail(
     client: httpx.AsyncClient, source_uri: str, max_bytes: int, title: str | None = None
 ) -> DetailMetadata | None:
-    response = await client.get(source_uri, headers=_HEADERS)
-    response.raise_for_status()
+    # Detail enrichment is optional: the record is already sourced from the API
+    # payload, so a slow or broken product page must not fail the whole run.
+    try:
+        response = await client.get(source_uri, headers=_HEADERS)
+        response.raise_for_status()
+    except httpx.HTTPError:
+        return None
+
     if len(response.content) > max_bytes:
         return None
     return _detail_metadata(response.text, title)
@@ -628,7 +648,7 @@ async def fetch(config: dict[str, Any]) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     page = 1
 
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
         terms = await _fetch_taxonomy(client, endpoint, taxonomy, max_bytes) if taxonomy else {}
         taxonomy_context = TaxonomyContext(field=taxonomy, terms=terms) if taxonomy else None
         while True:
@@ -637,8 +657,12 @@ async def fetch(config: dict[str, Any]) -> list[dict[str, Any]]:
             response.raise_for_status()
             if len(response.content) > max_bytes:
                 break
-            posts = response.json()
-            if not isinstance(posts, list) or not posts:
+            posts = _json_list(response)
+            if posts is None:
+                raise RuntimeError(
+                    "wordpress route answered with a non-JSON challenge page (blocked)"
+                )
+            if not posts:
                 break
             for post in posts:
                 if taxonomy_context and not _included_post(
