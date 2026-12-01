@@ -1,9 +1,12 @@
+import logging
 from enum import StrEnum
 from typing import ClassVar, TypeAlias
 
 import httpx
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
+
+logger = logging.getLogger(__name__)
 
 JsonObject: TypeAlias = dict[str, JsonValue]
 
@@ -51,6 +54,9 @@ def sidecar_http_error(
 
 
 def sidecar_runtime_error(operation: str, error: Exception) -> HTTPException:
+    # A 500 with no traceback is unoperable; log the exception before mapping it.
+    logger.exception("sidecar %s failed", operation, exc_info=error)
+
     # Classify by exception type before falling back to message inspection.
     # Scrapling and httpx raise types that a string match cannot distinguish.
     if isinstance(error, httpx.TimeoutException):
