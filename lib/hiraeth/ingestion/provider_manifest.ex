@@ -28,12 +28,14 @@ defmodule Hiraeth.Ingestion.ProviderManifest do
     cadence_hours: 24
   ]
 
-  @manifest_dir Application.app_dir(:hiraeth, "priv/catalog_sources/provider_manifests")
-
   @doc """
   Returns the default directory for provider manifest JSON files.
+
+  Resolved at call time, not compile time: a release puts `priv/` under
+  `lib/hiraeth-<vsn>/`, so a compiled-in build path would miss the manifests
+  and the scheduler would never see a dispatchable source.
   """
-  def default_dir, do: @manifest_dir
+  def default_dir, do: Application.app_dir(:hiraeth, "priv/catalog_sources/provider_manifests")
 
   @doc """
   Loads a provider manifest JSON file, validates it, and returns a `%ProviderManifest{}` struct.
