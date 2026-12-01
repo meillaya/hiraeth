@@ -116,6 +116,12 @@ RUN mkdir -p /app/priv/static/covers/cache \
        rm -rf "$d/cache" && ln -s /app/priv/static/covers/cache "$d/cache"; \
      done
 
+# Ingestion keeps a retained snapshot per provider on the container disk. The
+# app resolves that root at compile time to /app/priv/source_snapshots, which
+# the release does not ship, so create it writable before dropping privileges.
+RUN mkdir -p /app/priv/source_snapshots \
+  && chown -R nobody:nogroup /app/priv/source_snapshots
+
 USER nobody
 
 CMD ["/app/bin/hiraeth", "start"]
