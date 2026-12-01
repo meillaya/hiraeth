@@ -43,7 +43,16 @@ def manifests_dir() -> Path:
 def provider_config(provider: str, request_config: JsonObject) -> JsonObject:
     """Return the manifest the sidecar will act on for a provider."""
     if secure_mode():
-        return {**load_manifest(provider), "provider": provider}
+        manifest = load_manifest(provider)
+        # Secure mode ignores the caller's config, so the publisher label has to
+        # come from the manifest too. Without it adapters fall back to the
+        # provider key and records land under a press named
+        # "and_other_stories_official_store".
+        return {
+            **manifest,
+            "provider": provider,
+            "publisher_name": manifest.get("publisher_name") or manifest.get("name"),
+        }
 
     return {**request_config, "provider": provider}
 
