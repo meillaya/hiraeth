@@ -14,7 +14,14 @@ defmodule Hiraeth.Ingestion.ProviderScheduler do
   safeguards own destructive catalog application.
   """
 
-  alias Hiraeth.Ingestion.{IngestionEvent, ProviderRun, ProviderSource, Telemetry}
+  alias Hiraeth.Ingestion.{
+    IngestionEvent,
+    ProviderManifest,
+    ProviderRun,
+    ProviderSource,
+    Telemetry
+  }
+
   alias Hiraeth.Oban.ProviderIngestionWorker
 
   require Ash.Query
@@ -156,7 +163,8 @@ defmodule Hiraeth.Ingestion.ProviderScheduler do
   end
 
   defp dispatchable_source?(source) do
-    is_binary(source.manifest_uri) and File.regular?(source.manifest_uri)
+    is_binary(source.manifest_uri) and
+      File.regular?(ProviderManifest.resolve(source.manifest_uri))
   end
 
   defp manual_provider?(source) do

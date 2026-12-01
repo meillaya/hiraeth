@@ -43,6 +43,7 @@ defmodule Hiraeth.Ingestion.ProviderManifest do
   Raises on file read errors, JSON decode errors, or validation failures.
   """
   def load!(file_path) do
+    file_path = resolve(file_path)
     body = File.read!(file_path)
 
     decoded =
@@ -62,6 +63,20 @@ defmodule Hiraeth.Ingestion.ProviderManifest do
         raise "manifest validation failed for #{file_path}:\n#{reasons}"
     end
   end
+
+  @doc """
+  Resolves a manifest path recorded against the app's priv directory.
+
+  Provider sources store the manifest location as `priv/catalog_sources/...`
+  so the value survives a release. Reading it needs the app directory, which
+  differs between a build tree and `lib/hiraeth-<vsn>/priv` in a release.
+  """
+  @spec resolve(String.t() | nil) :: String.t() | nil
+  def resolve(path) when is_binary(path) do
+    if Path.type(path) == :absolute, do: path, else: Application.app_dir(:hiraeth, path)
+  end
+
+  def resolve(_path), do: nil
 
   @doc """
   Returns the checked-in manifest path for a loaded manifest.
