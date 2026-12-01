@@ -22,6 +22,15 @@ ENV HIRAETH_SIDECAR_REQUIRE_SECURE=1
 # Run as a non-root user
 RUN useradd -m appuser \
   && chown -R appuser:appuser /app/app /app/manifests
+
+# The Scrapling base image keeps its browser builds under root's cache, which
+# appuser cannot traverse (/root is 0700). Grant directory traversal on /root and
+# read/execute on the browser tree; without this every StealthyFetcher call dies
+# with "Executable doesn't exist".
+ENV PLAYWRIGHT_BROWSERS_PATH=/root/.cache/ms-playwright
+RUN chmod a+X /root \
+  && chmod -R a+rX /root/.cache/ms-playwright
+
 USER appuser
 
 EXPOSE 8000
