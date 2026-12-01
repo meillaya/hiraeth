@@ -48,7 +48,6 @@ defmodule HiraethWeb.SearchLive do
     <Layouts.app
       flash={@flash}
       current_scope={%{}}
-      catalog_count={@results_count}
     >
       <Components.search_shell
         form={@form}

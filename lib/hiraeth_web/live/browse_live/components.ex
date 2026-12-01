@@ -9,21 +9,8 @@ defmodule HiraethWeb.BrowseLive.Components do
     ~H"""
     <div id="browse-shell">
       <header class="sb-pagehead">
-        <p class="sb-kicker">
-          The catalogue <span>/</span> {format_count(@pagination.total_count)} records
-        </p>
-        <div class="sb-pagehead__row">
-          <h1>Books</h1>
-          <p class="sb-pagehead__intro">
-            Every record in the Hiraeth index, from {format_count(length(@publishers))} independent
-            literary presses. Filter by press, format, or collection.
-          </p>
-        </div>
-        <p class="sb-pagehead__meta">
-          <span><strong>{format_count(@pagination.total_count)}</strong> books</span>
-          <span><strong>{format_count(length(@publishers))}</strong> presses</span>
-          <span><strong>{format_count(length(@series))}</strong> collections</span>
-        </p>
+        <p class="sb-kicker">The catalogue</p>
+        <h1>Books</h1>
       </header>
 
       <.filter_tray
@@ -35,11 +22,8 @@ defmodule HiraethWeb.BrowseLive.Components do
         view={@view}
       />
 
-      <div class="sb-resultsline">
-        <p><strong id="results-count">{format_count(@pagination.total_count)}</strong> books</p>
-        <p id="results-range">
-          Showing {range_text(@pagination)}
-        </p>
+      <div :if={@pagination.total_count > 0} class="sb-resultsline">
+        <p id="results-range">Showing {range_text(@pagination)} books</p>
       </div>
 
       <section id="catalog-index" aria-label="Catalogue results">
@@ -49,8 +33,7 @@ defmodule HiraethWeb.BrowseLive.Components do
           <div class="sb-empty" id="browse-empty">
             <div id="catalog-empty">
               <h2>No catalog entries match.</h2>
-              <p>Adjust the search or choose another shelf.</p>
-              <p :if={@query not in [nil, ""]} class="sb-kicker">Current search: {@query}</p>
+              <p>Adjust the filters to widen the search.</p>
               <.link navigate={~p"/browse"} class="sb-link">Clear the filters</.link>
             </div>
           </div>

@@ -14,14 +14,8 @@ defmodule HiraethWeb.SearchLive.Components do
     ~H"""
     <div id="search-shell">
       <header class="sb-pagehead">
-        <p class="sb-kicker">The catalogue <span>/</span> search</p>
-        <div class="sb-pagehead__row">
-          <h1>Search</h1>
-          <p class="sb-pagehead__intro">
-            Find a title, contributor, translator, press, collection, or ISBN. Results come
-            only from sourced catalogue records.
-          </p>
-        </div>
+        <p class="sb-kicker">The catalogue</p>
+        <h1>Search</h1>
       </header>
 
       <section class="sb-filter" aria-label="Search the catalogue">
@@ -72,7 +66,6 @@ defmodule HiraethWeb.SearchLive.Components do
       <%= if @results_count == 0 do %>
         <div class="sb-empty" id="search-empty">
           <h2>No catalog entries match.</h2>
-          <p>{empty_message(@query)}</p>
           <.link navigate={~p"/search"} class="sb-link">Clear search</.link>
         </div>
       <% else %>
@@ -107,10 +100,4 @@ defmodule HiraethWeb.SearchLive.Components do
 
   defp results_label(""), do: "Full index"
   defp results_label(query), do: "Results for “#{query}”"
-
-  defp empty_message(""), do: "The catalogue has no sourced records for this filter set."
-
-  defp empty_message(query),
-    do:
-      "No sourced record matches \"#{query}\". The archive did not fabricate a placeholder record."
 end

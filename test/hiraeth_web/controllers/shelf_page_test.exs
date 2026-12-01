@@ -24,7 +24,7 @@ defmodule HiraethWeb.ShelfPageTest do
     assert page_has?(html, "[data-shelf-export][hidden]")
     assert page_has?(html, "#shelf-start-grid .sb-book")
     assert page_has?(html, "#shelf-dialog", "Your shelf")
-    assert page_has?(html, ".sb-footer__nav a[href=\"/shelf\"]")
+    assert page_has?(html, ".sb-mobile a[href=\"/shelf\"]")
   end
 
   test "a book page exposes the save control and a bounded same-press tray", %{conn: conn} do

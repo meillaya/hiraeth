@@ -35,11 +35,6 @@ defmodule HiraethWeb.BookLive.Components do
           </div>
 
           <div class="sb-record__body">
-            <p class="sb-record__kicker">
-              {@book.publisher || "Publisher unknown"}
-              <span>/</span> {format_summary(@book[:formats]) || "Format unknown"}
-            </p>
-
             <h1 id="book-title" class={record_title_class(@book.title)}>{@book.title}</h1>
             <p :if={@book[:subtitle]} class="sb-record__translators">{@book.subtitle}</p>
 
@@ -212,12 +207,9 @@ defmodule HiraethWeb.BookLive.Components do
           aria-labelledby="related-title"
         >
           <div class="sb-shelf__head">
-            <div>
-              <h2 id="related-title">More from {@book.publisher || "this press"}</h2>
-              <p>Selected volumes</p>
-            </div>
+            <h2 id="related-title">More from {@book.publisher || "this press"}</h2>
             <.link navigate={~p"/publishers/#{@book.publisher_slug}"} class="sb-link">
-              All records →
+              All books →
             </.link>
           </div>
           <div class="sb-shelf__grid">
@@ -245,7 +237,6 @@ defmodule HiraethWeb.BookLive.Components do
       <% else %>
         <div id="book-not-found" class="sb-empty">
           <h2>No book matches.</h2>
-          <p>Choose another title from the catalogue.</p>
           <.link navigate={~p"/browse"} class="sb-link">Back to books</.link>
         </div>
       <% end %>

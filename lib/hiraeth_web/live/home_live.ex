@@ -35,9 +35,6 @@ defmodule HiraethWeb.HomeLive do
     <Layouts.app
       flash={@flash}
       current_scope={%{}}
-      catalog_count={@catalog_count}
-      press_count={@press_count}
-      series_count={@series_count}
     >
       <main id="home-shell">
         <section :if={@spotlight} class="sb-hero" id="home-spotlight">

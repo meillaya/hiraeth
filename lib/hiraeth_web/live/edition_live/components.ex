@@ -9,7 +9,7 @@ defmodule HiraethWeb.EditionLive.Components do
       <CatalogComponents.empty_state
         id="edition-not-found"
         title="No edition matches"
-        message="No edition matches that slug. The archive did not fabricate a placeholder record."
+        message="This edition is not in the catalogue."
         action_label="Back to browse"
         action_path="/browse"
       />

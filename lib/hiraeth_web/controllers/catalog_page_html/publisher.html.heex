@@ -1,9 +1,6 @@
 <HiraethWeb.Layouts.app
   flash={%{}}
   current_scope={%{}}
-  catalog_count={@catalog_count}
-  press_count={@publisher_count}
-  series_count={@series_count}
 >
   <div id="publisher-detail-shell">
     <header id="publisher-masthead" class="sb-presshead">
@@ -16,21 +13,10 @@
           book={sample_book(@publisher)}
           variant={:record}
         />
-        <p class="sb-figcap">
-          <span>{@publisher.name}</span>
-          <span>
-            {format_count(@publisher.editions_count)}
-            {count_label(@publisher.editions_count, "book")}
-          </span>
-        </p>
       </div>
 
       <div class="sb-presshead__body">
-        <p class="sb-kicker">
-          Publisher dossier <span>/</span>
-          {format_count(length(@publisher.groupings.series))}
-          {count_label(length(@publisher.groupings.series), "collection")}
-        </p>
+        <p class="sb-kicker">Publisher</p>
         <h1 id="publisher-title">{@publisher.name}</h1>
         <p :if={@publisher.description} class="sb-presshead__intro">
           {HiraethWeb.CatalogText.plain(@publisher.description, 420)}
@@ -66,21 +52,13 @@
 
     <section id="publisher-editions" class="sb-pressworks">
       <div class="sb-sectionhead">
-        <div>
-          <p class="sb-kicker">The catalogue</p>
-          <h2>Books from this press</h2>
-        </div>
-        <span class="sb-link--plain">
-          {format_count(@publisher.editions_count)}
-          {count_label(@publisher.editions_count, "book")}
-        </span>
+        <h2>Books from this press</h2>
       </div>
 
       <%= if @publisher.editions_count == 0 do %>
         <div id="publisher-no-editions" class="sb-empty sb-empty--press">
-          <h2>No books are attached.</h2>
-          <p>This publisher shelf is empty for now.</p>
-          <a href={~p"/publishers"} class="sb-link">Back to publishers</a>
+          <h2>No books yet.</h2>
+          <a href={~p"/publishers"} class="sb-link">All presses</a>
         </div>
       <% else %>
         <div id="publisher-editions-stream" class="sb-grid sb-grid--press">

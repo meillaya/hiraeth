@@ -11,24 +11,12 @@ defmodule HiraethWeb.SeriesLive.Components do
       assigns
       |> assign(:groups, group_by_press(assigns.series))
       |> assign(:series_total, length(assigns.series))
-      |> assign(:volume_total, Enum.sum(Enum.map(assigns.series, &(&1.editions_count || 0))))
 
     ~H"""
     <div id="series-shell">
       <header class="sb-pagehead">
-        <p class="sb-kicker">Collections <span>/</span> {format_count(@series_total)} series</p>
-        <div class="sb-pagehead__row">
-          <h1>Collections</h1>
-          <p class="sb-pagehead__intro">
-            Editorial series and imprints inside the catalogue, grouped by the press that
-            publishes them. Each collection opens into its records.
-          </p>
-        </div>
-        <p class="sb-pagehead__meta">
-          <span><strong>{format_count(@series_total)}</strong> collections</span>
-          <span><strong>{format_count(@volume_total)}</strong> volumes</span>
-          <span>Grouped by press</span>
-        </p>
+        <p class="sb-kicker">The catalogue</p>
+        <h1>Collections</h1>
       </header>
 
       <div id="series-rows" class="sb-collections">
@@ -76,32 +64,19 @@ defmodule HiraethWeb.SeriesLive.Components do
     <div id="series-detail-shell">
       <%= if @series do %>
         <header class="sb-pagehead">
-          <p class="sb-kicker">
-            Collection <span>/</span> {@series.publisher || "Independent press"}
-          </p>
-          <div class="sb-pagehead__row">
-            <h1 id="series-title">{@series.title}</h1>
-            <p class="sb-pagehead__intro">
-              A shelf for reading this collection across the archive, grouped from {@series.publisher ||
-                "an independent press"}.
-            </p>
-          </div>
+          <p class="sb-kicker">Collection</p>
+          <h1 id="series-title">{@series.title}</h1>
           <p class="sb-pagehead__meta">
             <span><strong>{format_count(@series.editions_count)}</strong> books</span>
             <span :if={@series.publisher}>
               <a href={~p"/publishers/#{@series.publisher_slug}"}>{@series.publisher}</a>
             </span>
-            <span>Series shelf</span>
           </p>
         </header>
 
         <section id="series-editions" class="sb-pressworks">
           <div class="sb-sectionhead">
-            <div>
-              <p class="sb-kicker">The collection</p>
-              <h2>Books in this collection</h2>
-            </div>
-            <span class="sb-link--plain">{format_count(@series.editions_count)} books</span>
+            <h2>Books</h2>
           </div>
 
           <div id="series-editions-stream" phx-update="stream" class="sb-grid sb-grid--press">
@@ -113,17 +88,6 @@ defmodule HiraethWeb.SeriesLive.Components do
             />
           </div>
         </section>
-
-        <aside id="series-context" class="sb-pressworks">
-          <div class="sb-listbar">
-            <span>Collection</span>
-            <span>{@series.title}</span>
-          </div>
-          <div class="sb-listbar">
-            <span>Publisher</span>
-            <span>{@series.publisher || "Unknown"}</span>
-          </div>
-        </aside>
       <% else %>
         <div id="series-not-found" class="sb-empty">
           <h2>No collection matches.</h2>

@@ -3,9 +3,8 @@ defmodule HiraethWeb.Layouts do
   Application layout for Hiraeth.
 
   The shell is a single paper sheet on a sage ground: brand and primary
-  navigation in a hairline header, the reading surface in the middle, and a
-  two-line colophon footer. All measurements come from the Hiraeth tokens in
-  `assets/css/tokens.css`.
+  navigation in a hairline header, the reading surface in the middle. All
+  measurements come from the Hiraeth tokens in `assets/css/tokens.css`.
   """
   use HiraethWeb, :html
 
@@ -35,12 +34,6 @@ defmodule HiraethWeb.Layouts do
   attr :current_scope, :map,
     default: nil,
     doc: "the current [scope](https://phoenix.hexdocs.pm/scopes.html)"
-
-  attr :catalog_count, :integer, default: nil, doc: "public catalog count for the colophon"
-
-  attr :press_count, :integer, default: nil, doc: "public publisher count for the colophon"
-
-  attr :series_count, :integer, default: nil, doc: "public collection count for the colophon"
 
   slot :inner_block, required: true
 
@@ -102,31 +95,6 @@ defmodule HiraethWeb.Layouts do
       <main id="main">
         {render_slot(@inner_block)}
       </main>
-
-      <footer class="sb-footer">
-        <div class="sb-footer__in">
-          <.link navigate={~p"/"} class="sb-footer__brand" aria-label="Hiraeth — home">
-            <.brand class="sb-footer__mark" />
-          </.link>
-
-          <nav class="sb-footer__nav" aria-label="Footer">
-            <.link navigate={~p"/browse"}>Books</.link>
-            <.link navigate={~p"/publishers"}>Publishers</.link>
-            <.link navigate={~p"/series"}>Collections</.link>
-            <.link navigate={~p"/shelf"}>Shelf</.link>
-            <.link navigate={~p"/search"}>Search</.link>
-          </nav>
-
-          <p :if={colophon_counts(assigns) != ""} class="sb-footer__counts">
-            {colophon_counts(assigns)}
-          </p>
-        </div>
-
-        <div class="sb-footer__base">
-          <span>Hiraeth, {DateTime.utc_now().year}</span>
-          <span>An index of independent literary presses</span>
-        </div>
-      </footer>
     </div>
 
     <.search_dialog />
@@ -179,7 +147,6 @@ defmodule HiraethWeb.Layouts do
       >
       </div>
       <div class="sb-search__foot">
-        <p class="sb-dialog__hint">Search by title, author, press, or collection.</p>
         <a class="sb-link" href={~p"/search"} data-search-all>All books →</a>
       </div>
     </dialog>
@@ -204,29 +171,6 @@ defmodule HiraethWeb.Layouts do
     </dialog>
     """
   end
-
-  defp colophon_counts(assigns) do
-    parts =
-      [
-        assigns[:catalog_count] && "#{format_count(assigns.catalog_count)} books",
-        assigns[:press_count] && "#{format_count(assigns.press_count)} presses",
-        assigns[:series_count] && "#{format_count(assigns.series_count)} collections"
-      ]
-      |> Enum.reject(&is_nil/1)
-
-    case parts do
-      [] -> ""
-      parts -> Enum.join(parts, " / ")
-    end
-  end
-
-  defp format_count(count) when is_integer(count) do
-    count
-    |> Integer.to_string()
-    |> String.replace(~r/\B(?=(\d{3})+(?!\d))/, ",")
-  end
-
-  defp format_count(count), do: to_string(count)
 
   @doc """
   Minimal operator shell for the authenticated candidate-review console.

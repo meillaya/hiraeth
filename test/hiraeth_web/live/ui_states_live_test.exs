@@ -22,10 +22,11 @@ defmodule HiraethWeb.UiStatesLiveTest do
            ) =~ "The archive kept your filters intact."
   end
 
-  test "empty catalog and query states preserve the user's filter context", %{conn: conn} do
+  test "empty catalog and query states explain the result and offer a way out", %{conn: conn} do
     {:ok, browse, _html} = live(conn, ~p"/browse?q=zzzz-no-catalog-match-🚫&page=99")
     assert has_element?(browse, "#browse-empty", "No catalog entries match")
-    assert has_element?(browse, "#browse-empty", "zzzz-no-catalog-match-🚫")
+    assert has_element?(browse, "#browse-empty", "Clear the filters")
+    assert has_element?(browse, "#browse-empty a[href='/browse']")
   end
 
   test "not-found and missing-cover states are explicit", %{conn: conn} do
@@ -55,7 +56,7 @@ defmodule HiraethWeb.UiStatesLiveTest do
       create!(Publisher, %{name: "Empty Shelf Press", slug: "empty-shelf-press"}, admin)
 
     {publisher_view, _conn} = page(conn, "/publishers/#{publisher.slug}")
-    assert page_has?(publisher_view, "#publisher-no-editions", "No books are attached")
+    assert page_has?(publisher_view, "#publisher-no-editions", "No books yet")
 
     series = create!(Series, %{title: "Unnumbered Sequence", slug: "unnumbered-sequence"}, admin)
     work = create!(Work, %{title: "Loose Leaf Noon", slug: "loose-leaf-noon"}, admin)

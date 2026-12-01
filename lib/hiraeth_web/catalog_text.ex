@@ -65,15 +65,32 @@ defmodule HiraethWeb.CatalogText do
 
   def unknown_contributor?(_name), do: false
 
+  @sentence_end ~r/[.!?][”’"']?\s/u
+
   defp truncate(text, limit) do
     if String.length(text) <= limit do
       text
     else
-      text
-      |> String.slice(0, limit)
-      |> String.replace(~r/\s+\S*$/u, "")
-      |> Kernel.<>("…")
+      head = String.slice(text, 0, limit)
+
+      case last_sentence_end(head) do
+        # Close on a finished sentence when one lands late enough in the budget.
+        finish when is_integer(finish) and finish >= div(limit * 55, 100) ->
+          head |> binary_part(0, finish) |> String.trim_trailing()
+
+        _ ->
+          head
+          |> String.replace(~r/\s+\S*$/u, "")
+          |> Kernel.<>("…")
+      end
     end
+  end
+
+  defp last_sentence_end(head) do
+    @sentence_end
+    |> Regex.scan(head, return: :index)
+    |> Enum.map(fn [{start, length} | _] -> start + length end)
+    |> List.last()
   end
 
   defp decode_entities(text) do

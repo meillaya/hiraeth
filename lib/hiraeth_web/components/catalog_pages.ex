@@ -31,8 +31,7 @@ defmodule HiraethWeb.CatalogPages do
             {CatalogText.plain(@spotlight.description, 260)}
           </p>
           <p class="sb-hero__meta">
-            {@spotlight.publisher || "Publisher unknown"}, {published_year(@spotlight)}
-            <span>/</span> {format_line(@spotlight)}
+            {published_year(@spotlight)} <span>/</span> {format_line(@spotlight)}
           </p>
           <a href={~p"/books/#{@spotlight.slug}"} class="sb-button">
             Open the book <span>→</span>
@@ -48,32 +47,23 @@ defmodule HiraethWeb.CatalogPages do
               fetchpriority="high"
             />
           </a>
-          <p class="sb-figcap">
-            <span>{@spotlight.title}</span>
-            <span>{role_names(@spotlight[:authors]) || @spotlight.publisher}</span>
-          </p>
         </div>
       </section>
 
       <section :if={!@spotlight} class="sb-empty" id="home-empty">
-        <h2>No public catalog records</h2>
-        <p>
-          No public catalog records are available yet. Seed or import sourced editions before opening the archive.
-        </p>
-        <a href="/browse" class="sb-link">Browse the empty catalogue</a>
+        <h2>Nothing catalogued yet</h2>
+        <p>Sourced records will appear here as they arrive.</p>
       </section>
 
       <section class="sb-ledger" aria-label="Catalogue counts">
-        <a href="/browse"><strong>{format_count(@catalog_count)}</strong><span>Books in this edition</span></a>
-        <a href="/publishers"><strong>{format_count(@press_count)}</strong><span>Independent presses</span></a>
+        <a href="/browse"><strong>{format_count(@catalog_count)}</strong><span>Books</span></a>
+        <a href="/publishers"><strong>{format_count(@press_count)}</strong><span>Presses</span></a>
         <a href="/series"><strong>{format_count(@series_count)}</strong><span>Collections</span></a>
       </section>
 
       <section class="sb-shelf" id="recent-acquisitions">
         <div class="sb-shelf__head">
-          <div>
-            <h2>Four more</h2><p>From the catalogue</p>
-          </div>
+          <h2>From the catalogue</h2>
           <a href="/browse?sort=newest" class="sb-link">All {format_count(@catalog_count)} books →</a>
         </div>
         <div id="recent-books" class="sb-shelf__grid">
@@ -98,9 +88,7 @@ defmodule HiraethWeb.CatalogPages do
 
       <section class="sb-presses">
         <div class="sb-sectionhead">
-          <div>
-            <p class="sb-kicker">The presses</p><h2>Independent publishers</h2>
-          </div>
+          <h2>Presses</h2>
           <a href="/publishers" class="sb-link">All {format_count(@press_count)} presses →</a>
         </div>
         <div class="sb-presslist">

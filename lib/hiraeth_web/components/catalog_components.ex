@@ -584,20 +584,16 @@ defmodule HiraethWeb.CatalogComponents do
   end
 
   attr :publisher, :map, required: true
-  attr :index, :integer, default: nil
 
-  @doc "One row in the static publisher directory."
-  def press_row(assigns) do
+  @doc "One cover card in the static publisher directory."
+  def press_card(assigns) do
     ~H"""
     <a
       id={"publisher-#{@publisher.slug}"}
-      class="sb-pressitem"
+      class="sb-presscard"
       href={~p"/publishers/#{@publisher.slug}"}
     >
-      <span class="sb-pressitem__no">{number(@index)}</span>
-      <span class="sb-pressitem__name">{@publisher.name}</span>
-      <span class="sb-pressitem__count">{format_count(@publisher.editions_count)} books</span>
-      <span class="sb-pressitem__thumb">
+      <span class="sb-presscard__well">
         <.catalog_cover
           :if={sample_book(@publisher)}
           book={sample_book(@publisher)}
@@ -607,6 +603,8 @@ defmodule HiraethWeb.CatalogComponents do
           {initial(@publisher.name)}
         </span>
       </span>
+      <span class="sb-presscard__name">{@publisher.name}</span>
+      <span class="sb-presscard__count">{format_count(@publisher.editions_count)} books</span>
     </a>
     """
   end
@@ -659,11 +657,6 @@ defmodule HiraethWeb.CatalogComponents do
   defp initial(name) when is_binary(name) do
     name |> String.first() |> Kernel.||("H") |> String.upcase()
   end
-
-  defp number(nil), do: "—"
-
-  defp number(index),
-    do: index |> Kernel.+(1) |> Integer.to_string() |> String.pad_leading(2, "0")
 
   defp format_count(count) when is_integer(count) do
     count

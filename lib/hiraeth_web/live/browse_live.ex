@@ -60,8 +60,6 @@ defmodule HiraethWeb.BrowseLive do
     <Layouts.app
       flash={@flash}
       current_scope={%{}}
-      catalog_count={@pagination.total_count}
-      press_count={@press_count}
     >
       <Components.browse_shell
         filter_form={@filter_form}

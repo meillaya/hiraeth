@@ -50,8 +50,6 @@ defmodule HiraethWeb.SeriesLive do
     <Layouts.app
       flash={@flash}
       current_scope={%{}}
-      press_count={@press_count}
-      series_count={@series_count}
     >
       <Components.index series={@series} series_empty?={@series_empty?} />
     </Layouts.app>
@@ -63,9 +61,6 @@ defmodule HiraethWeb.SeriesLive do
     <Layouts.app
       flash={@flash}
       current_scope={%{}}
-      catalog_count={@series && @series.editions_count}
-      press_count={@press_count}
-      series_count={@series_count}
     >
       <Components.show series={@series} streams={@streams} />
     </Layouts.app>

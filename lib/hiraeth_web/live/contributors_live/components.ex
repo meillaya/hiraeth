@@ -10,18 +10,8 @@ defmodule HiraethWeb.ContributorsLive.Components do
     ~H"""
     <div id="contributors-shell">
       <header class="sb-pagehead">
-        <p class="sb-kicker">Role-aware directory <span>/</span> {title(@role)}</p>
-        <div class="sb-pagehead__row">
-          <h1>{title(@role)}</h1>
-          <p class="sb-pagehead__intro">
-            Authors, translators, and other sourced contributors represented in the public
-            catalogue. Roles come from the publisher's own record, never inferred.
-          </p>
-        </div>
-        <p class="sb-pagehead__meta">
-          <span>Directory</span>
-          <span>Grouped by sourced role</span>
-        </p>
+        <p class="sb-kicker">Directory</p>
+        <h1>{title(@role)}</h1>
 
         <nav
           id="contributor-roles"
@@ -68,21 +58,13 @@ defmodule HiraethWeb.ContributorsLive.Components do
         <header class="sb-presshead">
           <div class="sb-presshead__cover">
             <div class="sb-pressmark">{initial(@contributor.name)}</div>
-            <p class="sb-figcap">
-              <span>{role_list(@contributor.roles)}</span>
-              <span>{@contributor.books_count} books</span>
-            </p>
           </div>
 
           <div class="sb-presshead__body">
-            <p class="sb-kicker">Contributor <span>/</span> sourced shelf</p>
+            <p class="sb-kicker">Contributor</p>
             <h1 id="contributor-title">{@contributor.name}</h1>
             <p id="contributor-roles" class="sb-presshead__intro">
               {role_list(@contributor.roles)}
-            </p>
-            <p class="sb-presshead__intro">
-              Related records appear only when the contributor relationship is sourced in the
-              catalogue.
             </p>
             <div class="sb-pressledger">
               <span><strong>{@contributor.books_count}</strong> books</span>
@@ -93,11 +75,7 @@ defmodule HiraethWeb.ContributorsLive.Components do
 
         <section id="contributor-books" class="sb-pressworks">
           <div class="sb-sectionhead">
-            <div>
-              <p class="sb-kicker">The catalogue</p>
-              <h2>Related sourced books</h2>
-            </div>
-            <span class="sb-link--plain">{@contributor.books_count} records</span>
+            <h2>Books</h2>
           </div>
           <div id="contributor-books-stream" phx-update="stream" class="sb-grid sb-grid--press">
             <CatalogComponents.sb_book_card
@@ -111,7 +89,6 @@ defmodule HiraethWeb.ContributorsLive.Components do
       <% else %>
         <div id="contributor-not-found" class="sb-empty">
           <h2>No contributor matches.</h2>
-          <p>No sourced contributor matches that slug. Choose another name from the directory.</p>
           <.link navigate={~p"/contributors"} class="sb-link">Back to contributors</.link>
         </div>
       <% end %>

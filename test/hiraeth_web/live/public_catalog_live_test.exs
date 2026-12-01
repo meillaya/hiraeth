@@ -619,7 +619,7 @@ defmodule HiraethWeb.PublicCatalogLiveTest do
     assert page_has?(publisher, "#publisher-editions", "Rich Metadata Novel")
 
     {series, _html} = page(conn, "/series/#{fixture.series_slug}")
-    assert page_has?(series, "#series-context", "Metadata Series")
+    assert page_has?(series, "#series-title", "Metadata Series")
     assert page_has?(series, "#series-editions", "Rich Metadata Novel")
   end
 
