@@ -753,7 +753,16 @@ defmodule Hiraeth.Covers do
     Enum.each(paths, &upload_cached_path/1)
   end
 
-  defp upload_cached_path(path) when is_binary(path) do
+  @doc """
+  Uploads one cached cover file to the configured store when it changed.
+
+  The local cache is container-local and disposable, so anything that writes a
+  cover must also publish it; ingestion uses this after caching a cover.
+  """
+  @spec upload_cached_path(String.t() | nil) :: :ok | :unchanged | :error | :skipped
+  def upload_cached_path(path), do: do_upload_cached_path(path)
+
+  defp do_upload_cached_path(path) when is_binary(path) do
     key = object_key(path)
 
     cond do
@@ -768,7 +777,7 @@ defmodule Hiraeth.Covers do
     end
   end
 
-  defp upload_cached_path(_path), do: :skipped
+  defp do_upload_cached_path(_path), do: :skipped
 
   defp upload_if_changed(key, path) do
     case File.read(path) do

@@ -179,7 +179,8 @@ defmodule Hiraeth.Ingestion.CoverPipeline do
          :ok <- File.write(cache_path, body),
          thumbnail_path = thumbnail_path(cover.source_url, cache_root),
          {:ok, generated_thumbnail_path} <-
-           run_thumbnailer(thumbnailer, cache_path, thumbnail_path) do
+           run_thumbnailer(thumbnailer, cache_path, thumbnail_path),
+         :ok <- publish(cache_path, generated_thumbnail_path) do
       {:ok, cover, cache_path, generated_thumbnail_path}
     else
       {:error, reason} -> {:error, cover, reason}
@@ -188,6 +189,14 @@ defmodule Hiraeth.Ingestion.CoverPipeline do
     exception -> {:error, cover, Exception.message(exception)}
   catch
     kind, reason -> {:error, cover, "#{kind}: #{inspect(reason)}"}
+  end
+
+  # The container disk is ephemeral: a cover cached only there becomes a 404 on
+  # every page that shows the book once the container is replaced. Publish each
+  # cached file to the durable store as it is written.
+  defp publish(cache_path, thumbnail_path) do
+    Enum.each([cache_path, thumbnail_path], &Covers.upload_cached_path/1)
+    :ok
   end
 
   defp validate_url(%{source_url: url, provider: provider} = cover) do
