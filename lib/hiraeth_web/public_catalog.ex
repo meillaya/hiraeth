@@ -97,6 +97,10 @@ defmodule HiraethWeb.PublicCatalog do
     PublicWorks.book_page(query, page, page_size)
   end
 
+  @doc "Returns every public book slug, for static export."
+  @spec all_book_slugs() :: [String.t()]
+  def all_book_slugs, do: PublicWorks.all_book_slugs()
+
   @doc """
   Returns the number of public books matching the filters.
   """

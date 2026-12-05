@@ -19,6 +19,16 @@ defmodule Hiraeth.Catalog.PublicWorks do
 
   @type filters :: %{optional(atom() | String.t()) => term()}
 
+  @doc "Returns every public book slug, ordered, for static export."
+  @spec all_book_slugs() :: [String.t()]
+  def all_book_slugs do
+    PublicWork
+    |> where([work], work.is_book)
+    |> order_by([work], asc: work.slug)
+    |> select([work], work.slug)
+    |> Repo.all()
+  end
+
   @doc """
   Counts the public works that match the filters without decoding a payload.
 
