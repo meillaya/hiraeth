@@ -42,7 +42,7 @@ defmodule Hiraeth.Oban.CoverBackfillWorker do
           source_urls: source_urls,
           cache_root: Map.get(args, "cache_root", @default_cache_root),
           timeout: 30_000,
-          max_concurrency: 4
+          max_concurrency: 1
         )
 
       {:ok,

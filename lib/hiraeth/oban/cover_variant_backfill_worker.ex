@@ -21,7 +21,7 @@ defmodule Hiraeth.Oban.CoverVariantBackfillWorker do
   require Logger
 
   @default_cache_root "priv/static/covers/cache"
-  @batch_size 100
+  @batch_size 50
 
   def default_cache_root, do: @default_cache_root
 
@@ -45,7 +45,7 @@ defmodule Hiraeth.Oban.CoverVariantBackfillWorker do
           variants_only?: true,
           cache_root: Map.get(args, "cache_root", @default_cache_root),
           timeout: 20_000,
-          max_concurrency: 4
+          max_concurrency: 1
         )
 
       Logger.info(
