@@ -73,7 +73,7 @@ config :phoenix, :json_library, Jason
 
 config :hiraeth, Oban,
   repo: Hiraeth.Repo,
-  queues: [ingestion: 4, covers: 4, audit: 2, projection: 2],
+  queues: [ingestion: 1, covers: 1, audit: 1, projection: 1],
   lifeline: [rescue_after: {1, :hour}],
   plugins: [
     Oban.Plugins.Pruner,

@@ -10,7 +10,7 @@ defmodule HiraethWeb.PageCache do
   use GenServer
 
   @table :hiraeth_page_cache
-  @max_entries 2_000
+  @max_entries 200
   @default_ttl_ms :timer.seconds(300)
 
   @spec start_link(term()) :: GenServer.on_start()

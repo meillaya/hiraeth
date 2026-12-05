@@ -101,6 +101,12 @@ RUN chown nobody /app
 ENV MIX_ENV="prod"
 ENV PHX_SERVER="true"
 
+# Railway exposes the host's 48 cores to the container, so an unpinned BEAM
+# builds 48 schedulers, dirty-CPU schedulers and async thread pools per service
+# and pays for them in memory. Two schedulers already exceed this catalogue's
+# concurrency, and the busy-wait settings stop idle schedulers spinning.
+ENV ERL_FLAGS="+S 2:2 +SDcpu 1:1 +SDio 1 +sbwt none +sbwtdcpu none +sbwtdio none"
+
 # Only copy the final release from the build stage
 COPY --from=builder --chown=nobody:root /app/_build/${MIX_ENV}/rel/hiraeth ./
 
