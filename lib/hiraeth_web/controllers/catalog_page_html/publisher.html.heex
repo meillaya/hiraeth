@@ -63,11 +63,17 @@
       <% else %>
         <div id="publisher-editions-stream" class="sb-grid sb-grid--press">
           <HiraethWeb.CatalogComponents.sb_book_card
-            :for={book <- @publisher.editions}
+            :for={book <- Enum.take(@publisher.editions, 24)}
             book={book}
             id_prefix="publisher-edition"
           />
         </div>
+
+        <p :if={@publisher.editions_count > 24} class="sb-pagehead__meta">
+          <a href={~p"/browse?publisher=#{@publisher.slug}"} class="sb-link">
+            All {format_count(@publisher.editions_count)} books from this press →
+          </a>
+        </p>
       <% end %>
     </section>
 

@@ -156,7 +156,10 @@ defmodule HiraethWeb.CatalogPageController do
   def contributors(conn, params) do
     role = Map.get(params, "role")
     contributors = PublicCatalog.contributors(role)
-    streams = %{contributors: Enum.map(contributors, &{"contributor-#{&1.slug}", &1})}
+
+    streams = %{
+      contributors: contributors |> Enum.take(300) |> Enum.map(&{"contributor-#{&1.slug}", &1})
+    }
 
     cached_page(conn, {:contributors, role, conn.query_string}, 60, fn ->
       render_page(:contributors,

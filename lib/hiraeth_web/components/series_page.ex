@@ -27,11 +27,17 @@ defmodule HiraethWeb.SeriesPage do
         </div>
         <div id="series-editions-stream" class="sb-grid sb-grid--press">
           <CatalogComponents.sb_book_card
-            :for={book <- @series.editions}
+            :for={book <- Enum.take(@series.editions, 24)}
             book={book}
             id_prefix="series-detail-edition"
           />
         </div>
+
+        <p :if={length(@series.editions) > 24} class="sb-pagehead__meta">
+          <a href={~p"/browse?series=#{@series.slug}"} class="sb-link">
+            All {format_count(length(@series.editions))} books in this collection →
+          </a>
+        </p>
       </section>
     </div>
     """

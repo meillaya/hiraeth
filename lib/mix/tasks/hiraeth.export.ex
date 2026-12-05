@@ -48,7 +48,12 @@ defmodule Mix.Tasks.Hiraeth.Export do
       Mix.shell().info("failed #{path} — #{inspect(reason)}")
     end)
 
+    copy_client_assets(out)
+    write_index(out)
+
     if limit == 0 do
+      inject_runtime(out)
+      rewrite_cover_base(out)
       write_redirects(out, paths)
       write_sitemap(out, paths)
     end
@@ -151,6 +156,94 @@ defmodule Mix.Tasks.Hiraeth.Export do
     case String.split(path, "?", parts: 2) do
       [p, q] -> {p, String.replace(q, "=", "-")}
       [p] -> {p, nil}
+    end
+  end
+
+  defp copy_client_assets(out) do
+    File.mkdir_p!(Path.join(out, "assets/js"))
+
+    File.cp!(
+      "assets/static/catalog.js",
+      Path.join(out, "assets/js/catalog-static.js")
+    )
+  end
+
+  defp write_index(out) do
+    books = all_books()
+
+    payload =
+      Jason.encode!(%{
+        books:
+          Enum.map(books, fn book ->
+            %{
+              s: book.slug,
+              t: book.title,
+              a: author_line(book),
+              p: book.publisher,
+              ps: book.publisher_slug,
+              y: book.year,
+              i: book.isbn,
+              c: book.series_titles,
+              f: Enum.map(book.formats || [], fn f -> f[:format_label] || f[:format] end),
+              co: cover_path(book)
+            }
+          end)
+      })
+
+    File.write!(Path.join(out, "catalog.json"), payload)
+    Mix.shell().info("index: #{length(books)} books, #{div(byte_size(payload), 1024)} KiB")
+  end
+
+  defp all_books do
+    first = PublicCatalog.book_page(%{}, 1, 100)
+    pages = first.total_pages || 1
+
+    1..pages
+    |> Enum.flat_map(fn page ->
+      if page == 1, do: first.entries, else: PublicCatalog.book_page(%{}, page, 100).entries
+    end)
+  end
+
+  defp author_line(book) do
+    (book.authors || [])
+    |> Enum.map(& &1[:name])
+    |> Enum.reject(&is_nil/1)
+    |> Enum.join(", ")
+  end
+
+  defp cover_path(%{cover: nil}), do: nil
+
+  defp cover_path(%{cover: cover}) do
+    path = cover.thumbnail_file_path || cover.cached_file_path
+    if is_binary(path), do: "/covers/cache/#{Path.basename(path)}"
+  end
+
+  defp inject_runtime(out) do
+    tag = ~s(<script src="/assets/js/catalog-static.js" defer></script>)
+
+    Enum.each(["browse/index.html", "search/index.html"], fn file ->
+      path = Path.join(out, file)
+
+      if File.exists?(path) do
+        html = File.read!(path)
+        File.write!(path, String.replace(html, "</body>", tag <> "</body>", global: false))
+      end
+    end)
+  end
+
+  defp rewrite_cover_base(out) do
+    case System.get_env("HIRAETH_COVER_BASE_URL") do
+      nil ->
+        :ok
+
+      "" ->
+        :ok
+
+      base ->
+        for path <- Path.wildcard(Path.join(out, "**/*.html")) do
+          html = File.read!(path)
+          File.write!(path, String.replace(html, "/covers/cache/", base <> "/covers/cache/"))
+        end
     end
   end
 
