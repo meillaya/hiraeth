@@ -341,6 +341,19 @@ fn dataset_for(
     };
     let mut records = outcome.records.clone();
     for record in &mut records {
+        if record.contributors.is_empty() {
+            // Sourced records without a byline get the same explicit sentinel
+            // the corpus uses; the web layer suppresses it. Never invent a
+            // real name.
+            record
+                .contributors
+                .push(hiraeth_ingest::record::Contributor {
+                    name: "Unknown contributor".to_string(),
+                    role: "author".to_string(),
+                    position: Some(0),
+                    extra: Default::default(),
+                });
+        }
         ensure_fetch_field_sources(record, manifest);
     }
     Ok(Dataset {
