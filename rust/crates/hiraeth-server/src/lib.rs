@@ -215,6 +215,7 @@ pub async fn serve(db: PathBuf, site: PathBuf, port: u16) -> Result<()> {
         .route("/covers/cache/{*path}", get(covers::cover_file))
         .route("/admin/covers/purge", post(covers::purge_cover))
         .fallback(get(static_file))
+        .layer(middleware::from_fn_with_state(state.clone(), static_first))
         .layer(middleware::from_fn(compress_and_etag))
         .with_state(state);
 
@@ -227,6 +228,63 @@ pub async fn serve(db: PathBuf, site: PathBuf, port: u16) -> Result<()> {
         .with_context(|| format!("bind {addr}"))?;
     axum::serve(listener, app).await.context("serve HTTP")?;
     Ok(())
+}
+
+/// Optional static-first origin: serve the pre-rendered export for public page
+/// paths while `/api`, `/admin`, `/ops`, health, and covers stay dynamic.
+async fn static_first(
+    State(state): State<AppState>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    let enabled = std::env::var("HIRAETH_STATIC_FIRST")
+        .map(|value| matches!(value.trim(), "true" | "1" | "yes"))
+        .unwrap_or(false);
+    if !enabled
+        || !matches!(
+            *request.method(),
+            axum::http::Method::GET | axum::http::Method::HEAD
+        )
+    {
+        return next.run(request).await;
+    }
+    let path = request.uri().path();
+    let dynamic_prefix = [
+        "/api/", "/admin", "/ops", "/health", "/ready", "/covers/", "/assets/",
+    ];
+    if dynamic_prefix.iter().any(|prefix| path.starts_with(prefix)) {
+        return next.run(request).await;
+    }
+    // Contributor detail pages remain dynamic; only the directory is static.
+    if path.starts_with("/contributors/") {
+        return next.run(request).await;
+    }
+    let decoded = percent_decode(path.trim_start_matches('/'));
+    if decoded
+        .split('/')
+        .any(|segment| segment == ".." || segment.contains('\0'))
+    {
+        return next.run(request).await;
+    }
+    let mut file = state.site.join(&decoded);
+    if decoded.is_empty() {
+        file = state.site.join("index.html");
+    } else if file.is_dir() || file.extension().is_none() {
+        file.push("index.html");
+    }
+    let Ok(body) = tokio::fs::read(&file).await else {
+        return next.run(request).await;
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(content_type(&file)),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=60, stale-while-revalidate=300"),
+    );
+    (StatusCode::OK, headers, body).into_response()
 }
 
 async fn compress_and_etag(request: Request<Body>, next: Next) -> Response {
