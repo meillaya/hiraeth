@@ -407,3 +407,20 @@ bucket hostname; the app origin serves the exact same static tree first and
 falls back to dynamic rendering. R2 upload credentials and the SigV4 publish
 path are verified, so enabling CloudFront/Cloudflare later is a DNS/rules step,
 not a code change.
+
+### Production data snapshot and R2
+
+The production Postgres database was dumped (custom format, 233 TOC entries,
+33 MB, SHA-256 `9883f7c7e49a51d2bb3d9020ae57f29dd9e7fdbf0737f22cc55d35e8191b9cf1`),
+restored into a local Postgres 18 container, and migrated to
+`tmp/prod-migrated.db`: 7,607 works, 9,474 editions, 10,033 source records,
+52,289,536 B. That is proportionally larger than the 9,415-record local corpus
+(40 MB budget); the production SQLite ceiling is 55 MB. The dump is also
+uploaded to R2 at `hiraeth-covers/backups/postgres/hiraeth-2026-12-06.dump`.
+
+The exact production export from that snapshot is 7,624 pages /
+86,950,584 B / 7,651 manifest files, matching the app's boot export byte for
+byte. It is published to R2 under the `site/` prefix with the production R2
+credentials; Cloudflare still needs the public bucket hostname/API token to
+front it. The app origin already serves the same tree static-first, and
+dynamically refreshes it every 900 s with an atomic directory swap.

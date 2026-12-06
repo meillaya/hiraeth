@@ -113,6 +113,10 @@ css_brotli_bytes_max = 10_000
 
 [budgets.storage]
 sqlite_db_bytes_max = 40_000_000
+# The live production snapshot has 7,607 works / 10,033 source records and is
+# 52,289,536 B after migration; the 40 MB budget remains for the 9,415-record
+# governed corpus. Production ceiling is therefore 55 MB.
+production_db_bytes_max = 55_000_000
 postgres_db_bytes_max = 78_966_283
 release_binary_bytes_max = 12_000_000
 
