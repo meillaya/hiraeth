@@ -1191,7 +1191,74 @@ fn all_command(args: &[String]) -> Result<()> {
             "port": port,
         }))?
     );
+    let refresh_seconds = std::env::var("HIRAETH_EXPORT_REFRESH_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(900);
+    if refresh_seconds > 0 {
+        spawn_export_refresh(db.clone(), site.clone(), base_url.clone(), refresh_seconds);
+    }
     hiraeth_server::serve_blocking(db, site, port)
+}
+
+/// Atomically refresh the static export on a fixed interval. The live tree is
+/// only swapped after the next tree is complete; a failed refresh leaves the
+/// previous export serving.
+fn spawn_export_refresh(db: PathBuf, site: PathBuf, base_url: String, interval_seconds: u64) {
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(interval_seconds.max(60)));
+            let next = site.with_extension("next");
+            let previous = site.with_extension("previous");
+            let started = std::time::Instant::now();
+            let result = hiraeth_server::export_site(&db, &next, &base_url);
+            match result {
+                Ok(summary) => {
+                    if previous.exists() {
+                        let _ = std::fs::remove_dir_all(&previous);
+                    }
+                    if site.exists() {
+                        let _ = std::fs::rename(&site, &previous);
+                    }
+                    let swapped = std::fs::rename(&next, &site);
+                    if let Err(error) = swapped {
+                        // Restore the old tree if the swap failed.
+                        let _ = std::fs::rename(&previous, &site);
+                        eprintln!(
+                            "{}",
+                            serde_json::to_string(&json!({
+                                "event": "export.refresh.error",
+                                "error": error.to_string(),
+                            }))
+                            .unwrap_or_default()
+                        );
+                        continue;
+                    }
+                    let _ = std::fs::remove_dir_all(&previous);
+                    println!(
+                        "{}",
+                        serde_json::to_string(&json!({
+                            "event": "export.refresh",
+                            "site": site.display().to_string(),
+                            "elapsed_ms": started.elapsed().as_millis(),
+                            "summary": summary,
+                        }))
+                        .unwrap_or_default()
+                    );
+                }
+                Err(error) => {
+                    eprintln!(
+                        "{}",
+                        serde_json::to_string(&json!({
+                            "event": "export.refresh.error",
+                            "error": error.to_string(),
+                        }))
+                        .unwrap_or_default()
+                    );
+                }
+            }
+        }
+    });
 }
 
 fn soak_command(args: &[String]) -> Result<()> {
