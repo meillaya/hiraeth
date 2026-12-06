@@ -1365,7 +1365,18 @@ fn entrypoint_command() -> Result<()> {
         "serve" | "web" => serve_command(&args),
         "worker" => worker_command(&args),
         "soak" => soak_command(&args),
-        other => bail!("unknown HIRAETH_ROLE {other:?}; use all|serve|worker|soak"),
+        "fetchd" | "fetch" => {
+            let binary = std::env::var("HIRAETH_FETCHD_BIN")
+                .unwrap_or_else(|_| "/usr/local/bin/hiraeth-fetchd".to_string());
+            let status = std::process::Command::new(&binary)
+                .status()
+                .with_context(|| format!("run {binary}"))?;
+            if !status.success() {
+                bail!("hiraeth-fetchd exited with {status}");
+            }
+            Ok(())
+        }
+        other => bail!("unknown HIRAETH_ROLE {other:?}; use all|serve|worker|fetchd|soak"),
     }
 }
 

@@ -116,10 +116,9 @@ routes, 17/17 API contract checks, 7,565/7,565 migrated book payloads exact,
 
 ## Deployment
 
-`Dockerfile` builds the app image (`CMD hiraeth entrypoint`, role `all` by
-default); `Dockerfile.fetchd` builds the private fetch image. Railway runs one
-app service with the SQLite volume, one private `fetchd` service, and an
-optional 7-day `soak` service using the same app image with
+`Dockerfile` builds one image used by both services: `HIRAETH_ROLE=all` for the
+app (SQLite volume, web + worker + export) and `HIRAETH_ROLE=fetchd` for the
+private fetch service. An optional 7-day soak probe uses the same image with
 `HIRAETH_ROLE=soak`. Required environment:
 
 - `HIRAETH_DB_PATH` — SQLite file on the persistent volume.
