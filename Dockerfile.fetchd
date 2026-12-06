@@ -13,8 +13,8 @@ ARG OBSCURA_VERSION=v0.2.8
 ARG OBSCURA_ARCH=x86_64-linux-no-render-stealth
 FROM debian:bookworm-slim AS obscura
 
-ARG OBSCURA_VERSION
-ARG OBSCURA_ARCH
+ARG OBSCURA_VERSION=v0.2.8
+ARG OBSCURA_ARCH=x86_64-linux-no-render-stealth
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl tar \
