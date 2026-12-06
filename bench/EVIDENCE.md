@@ -377,3 +377,26 @@ The only over-budget item is total image bytes (233.7 MB vs the 200 MB plan
 target), renegotiated because the Obscura binary alone is 64.1 MB after choosing
 its no-render stealth variant. Main image budget (≤60 MB) and fetchd memory
 budgets are met or pending measurement.
+
+## Production cutover: Railway (2026-12-06)
+
+| Surface | Result |
+|---|---|
+| Public origin | `https://hiraeth.up.railway.app` now runs the Rust app |
+| App service | `web`, image `Dockerfile` default `app`, `HIRAETH_ROLE=all`, `/data` volume |
+| Fetch service | `fetchd`, same image, `HIRAETH_ROLE=fetchd`, private networking, 16 manifests, Obscura configured |
+| Soak service | `soak`, same image, `HIRAETH_ROLE=soak`, 604800 s, 10 s interval, JSONL on `/data` |
+| Old services | `worker` and `sidecar` deleted; `Postgres` scaled to 0 and retained as rollback |
+| First boot | Postgres→SQLite migration inside the volume, provider sources seeded from 16 manifests |
+| Live API | 7,607 works (production corpus includes 42 non-local works) |
+| Static-first | public pages served from `/data/site`; home/book 0.11 s over the public edge, API 0.16 s |
+| Ingestion | `ingest.fetch` jobs staged Seagull 851, NYRB 720, Wakefield 106; quarantine findings retained for review |
+| R2 | publish dry-run with production R2 credentials: 7,609 presigned objects in 55 ms |
+| Unified image | 150,228,685 B; two services 300,457,370 B (budget renegotiated to 320 MB) |
+
+First boot migrated the production catalogue and seeded all 16 provider
+sources; the worker immediately fetched through the private fetchd service.
+The 7-day soak started 2026-12-06T05:29Z and runs until 2026-12-13T05:29Z.
+Postgres is stopped but retained with its volume for the rollback window.
+Cloudflare/R2 static delivery still requires a Cloudflare API token/public
+bucket hostname; the app-served static tree is the current origin.

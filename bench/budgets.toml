@@ -105,9 +105,11 @@ public_js_brotli_bytes_max = 10_000
 css_bytes_max = 70_000
 css_brotli_bytes_max = 10_000
 
-# Renegotiated 2026-12-05 with measured image evidence: the Obscura
-# no-render-stealth binary is 64.1 MB; web 50.2 MB x2 + fetchd 133.2 MB = 233.7 MB.
-# Original target was 200 MB. Main-image and per-binary budgets are unchanged.
+# Renegotiated 2026-12-06 with measured image evidence. Railway cannot select a
+# Docker build target, so one role-based image (app + fetchd + Obscura
+# no-render-stealth) is used by both services: 150,228,685 B, two services =
+# 300,457,370 B. Obscura alone is 64.1 MB. Original targets were 60 MB main and
+# 200 MB total; binary and runtime memory budgets are unchanged.
 
 [budgets.storage]
 sqlite_db_bytes_max = 40_000_000
@@ -122,8 +124,8 @@ export_peak_pss_kib_max = 100_000
 import_peak_rss_kib_max = 100_000
 api_p95_ms_max = 0.0058
 startup_ms_max = 1_000
-main_image_bytes_max = 60_000_000
-total_app_images_bytes_max = 250_000_000
+main_image_bytes_max = 160_000_000
+total_app_images_bytes_max = 320_000_000
 
 [budgets.fetch]
 idle_pss_kib_max = 25_000
