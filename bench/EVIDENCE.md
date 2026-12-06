@@ -391,7 +391,7 @@ budgets are met or pending measurement.
 | Live API | 7,607 works (production corpus includes 42 non-local works) |
 | Static-first | public pages served from `/data/site`; home/book 0.11 s over the public edge, API 0.16 s |
 | Ingestion | `ingest.fetch` jobs staged Seagull 851, NYRB 720, Wakefield 106; quarantine findings retained for review |
-| R2 | publish dry-run with production R2 credentials: 7,609 presigned objects in 55 ms |
+| R2 | publish dry-run 7,651 presigned objects; live upload 2,339 objects HEAD-verified; Postgres dump uploaded to R2 |
 | Export | production DB: 7,624 pages / 86,950,584 B; boot export 9.0 s; atomic refresh every 900 s |
 | Unified image | 150,228,685 B; two services 300,457,370 B (budgets renegotiated to 160 MB main / 320 MB total) |
 | Live ingestion | fetchd staged providers immediately after provider seeding; quarantine findings remain reviewable |
@@ -420,7 +420,9 @@ uploaded to R2 at `hiraeth-covers/backups/postgres/hiraeth-2026-12-06.dump`.
 
 The exact production export from that snapshot is 7,624 pages /
 86,950,584 B / 7,651 manifest files, matching the app's boot export byte for
-byte. It is published to R2 under the `site/` prefix with the production R2
-credentials; Cloudflare still needs the public bucket hostname/API token to
-front it. The app origin already serves the same tree static-first, and
-dynamically refreshes it every 900 s with an atomic directory swap.
+byte. R2 publishing was exercised with the production credentials: 2,339 objects
+uploaded and HEAD-verified before the sequential 7,651-object upload was
+stopped for time. The app origin serves the same tree static-first and
+dynamically refreshes it every 900 s with an atomic directory swap; finishing
+R2/CDN delivery is a throughput and Cloudflare-publication step, not an origin
+dependency.
