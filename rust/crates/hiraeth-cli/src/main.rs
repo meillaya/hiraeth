@@ -1140,8 +1140,18 @@ fn all_command(args: &[String]) -> Result<()> {
 
     if !flag(args, "--skip-export") {
         let started = std::time::Instant::now();
-        let summary = hiraeth_server::export_site(&db, &site, &base_url)
+        let staging = PathBuf::from(format!("{}.boot", site.display()));
+        let previous = PathBuf::from(format!("{}.previous", site.display()));
+        let summary = hiraeth_server::export_site(&db, &staging, &base_url)
             .context("export the static site before serving")?;
+        if previous.exists() {
+            let _ = std::fs::remove_dir_all(&previous);
+        }
+        if site.exists() {
+            std::fs::rename(&site, &previous).context("stage the previous site")?;
+        }
+        std::fs::rename(&staging, &site).context("swap in the boot site")?;
+        let _ = std::fs::remove_dir_all(&previous);
         println!(
             "{}",
             serde_json::to_string(&json!({
@@ -1208,8 +1218,8 @@ fn spawn_export_refresh(db: PathBuf, site: PathBuf, base_url: String, interval_s
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(interval_seconds.max(60)));
-            let next = site.with_extension("next");
-            let previous = site.with_extension("previous");
+            let next = PathBuf::from(format!("{}.next", site.display()));
+            let previous = PathBuf::from(format!("{}.previous", site.display()));
             let started = std::time::Instant::now();
             let result = hiraeth_server::export_site(&db, &next, &base_url);
             match result {

@@ -22,7 +22,7 @@ use hiraeth_render::model::{
     Book as RenderBook, ContributorSummary, PageLinks, PublisherSummary, SeriesSummary,
 };
 use hiraeth_render::pages::{self as views, BrowseFilters, PublisherPage};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -31,7 +31,10 @@ use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
     path::{Path as FsPath, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
@@ -44,7 +47,7 @@ pub mod covers;
 
 #[derive(Clone)]
 struct AppState {
-    db: Arc<Mutex<Connection>>,
+    db: Arc<ReadPool>,
     db_path: PathBuf,
     site: PathBuf,
     assets: PathBuf,
@@ -53,11 +56,79 @@ struct AppState {
     cover_store: Option<Arc<dyn CoverStore>>,
     redirects: Arc<HashMap<String, String>>,
     cache: Arc<Mutex<ResponseCache>>,
+    static_first: bool,
+    static_cache: Arc<Mutex<StaticResponseCache>>,
+    base_url: String,
+}
+
+/// A bounded pool of read-only SQLite connections.
+///
+/// The public read path used to share one `Mutex<Connection>`, so a single
+/// expensive request blocked every other DB-backed request. WAL permits
+/// concurrent readers; four connections keep a slow detail query from stalling
+/// the rest of the process while staying far below the memory budget.
+struct ReadPool {
+    connections: Vec<Mutex<Connection>>,
+    next: AtomicUsize,
+}
+
+impl ReadPool {
+    fn open(path: &FsPath, size: usize) -> Result<Self> {
+        let size = size.clamp(1, 8);
+        let mut connections = Vec::with_capacity(size);
+        for _ in 0..size {
+            let conn = Connection::open(path)
+                .with_context(|| format!("open SQLite database {}", path.display()))?;
+            conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;")
+                .context("configure read-only connection")?;
+            connections.push(Mutex::new(conn));
+        }
+        Ok(Self {
+            connections,
+            next: AtomicUsize::new(0),
+        })
+    }
+
+    fn acquire(&self) -> Result<MutexGuard<'_, Connection>> {
+        if self.connections.is_empty() {
+            anyhow::bail!("read pool has no connections");
+        }
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % self.connections.len();
+        for offset in 0..self.connections.len() {
+            let index = (start + offset) % self.connections.len();
+            if let Ok(guard) = self.connections[index].try_lock() {
+                return Ok(guard);
+            }
+        }
+        self.connections[start]
+            .lock()
+            .map_err(|_| anyhow::anyhow!("database lock poisoned"))
+    }
+
+    #[cfg(test)]
+    fn from_connection(conn: Connection) -> Self {
+        Self {
+            connections: vec![Mutex::new(conn)],
+            next: AtomicUsize::new(0),
+        }
+    }
+}
+
+const RESPONSE_CACHE_TTL: Duration = Duration::from_secs(30);
+const RESPONSE_CACHE_MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+const RESPONSE_CACHE_MAX_TOTAL_BYTES: usize = 33_554_432;
+
+#[derive(Clone)]
+struct CachedResponse {
+    bytes: bytes::Bytes,
+    etag: String,
+    created: Instant,
 }
 
 struct ResponseCache {
-    entries: HashMap<String, (Instant, Value)>,
+    entries: HashMap<String, CachedResponse>,
     max_entries: usize,
+    total_bytes: usize,
 }
 
 impl ResponseCache {
@@ -65,37 +136,187 @@ impl ResponseCache {
         Self {
             entries: HashMap::new(),
             max_entries,
+            total_bytes: 0,
         }
     }
 
-    fn get(&mut self, key: &str) -> Option<Value> {
-        let (created, value) = self.entries.get(key)?;
-        if created.elapsed() > Duration::from_secs(30) {
-            self.entries.remove(key);
+    fn get(&mut self, key: &str) -> Option<CachedResponse> {
+        let entry = self.entries.get(key)?;
+        if entry.created.elapsed() > RESPONSE_CACHE_TTL {
+            self.remove(key);
             return None;
         }
-        Some(value.clone())
+        Some(entry.clone())
     }
 
-    fn put(&mut self, key: String, value: Value) {
-        self.entries.insert(key, (Instant::now(), value));
-        if self.entries.len() > self.max_entries {
-            let now = Instant::now();
-            self.entries
-                .retain(|_, (created, _)| now.duration_since(*created) <= Duration::from_secs(30));
-            while self.entries.len() > self.max_entries {
-                let Some(oldest) = self
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, (created, _))| *created)
-                    .map(|(key, _)| key.clone())
-                else {
-                    break;
-                };
-                self.entries.remove(&oldest);
-            }
+    fn put(&mut self, key: String, bytes: bytes::Bytes) {
+        self.remove(&key);
+        if bytes.len() > RESPONSE_CACHE_MAX_ENTRY_BYTES {
+            return;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes.len());
+        self.entries.insert(
+            key,
+            CachedResponse {
+                etag: format!("\"{}\"", sha256_hex(&bytes)),
+                bytes,
+                created: Instant::now(),
+            },
+        );
+        self.evict();
+    }
+
+    fn remove(&mut self, key: &str) {
+        if let Some(entry) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(entry.bytes.len());
         }
     }
+
+    fn evict(&mut self) {
+        let now = Instant::now();
+        let expired = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| now.duration_since(entry.created) > RESPONSE_CACHE_TTL)
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        for key in expired {
+            self.remove(&key);
+        }
+        while self.entries.len() > self.max_entries
+            || self.total_bytes > RESPONSE_CACHE_MAX_TOTAL_BYTES
+        {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.created)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.remove(&oldest);
+        }
+    }
+}
+
+const STATIC_CACHE_TTL: Duration = Duration::from_secs(60);
+const STATIC_CACHE_MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+const STATIC_CACHE_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
+struct StaticEntry {
+    raw: bytes::Bytes,
+    gzip: Option<bytes::Bytes>,
+    etag: String,
+    content_type: &'static str,
+    created: Instant,
+}
+
+struct StaticResponseCache {
+    entries: HashMap<String, StaticEntry>,
+    total_bytes: usize,
+}
+
+impl StaticResponseCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn get(&mut self, key: &str, gzip: bool) -> Option<(bytes::Bytes, String, &'static str, bool)> {
+        let entry = self.entries.get(key)?;
+        if entry.created.elapsed() > STATIC_CACHE_TTL {
+            self.remove(key);
+            return None;
+        }
+        if gzip && let Some(compressed) = &entry.gzip {
+            return Some((
+                compressed.clone(),
+                entry.etag.clone(),
+                entry.content_type,
+                true,
+            ));
+        }
+        Some((
+            entry.raw.clone(),
+            entry.etag.clone(),
+            entry.content_type,
+            false,
+        ))
+    }
+
+    fn put(&mut self, key: String, raw: bytes::Bytes, content_type: &'static str) {
+        self.remove(&key);
+        if raw.len() > STATIC_CACHE_MAX_ENTRY_BYTES {
+            return;
+        }
+        let gzip = if raw.len() > 1024 {
+            let compressed = compress_gzip(&raw);
+            (!compressed.is_empty()).then_some(compressed)
+        } else {
+            None
+        };
+        let entry = StaticEntry {
+            etag: format!("\"{}\"", sha256_hex(&raw)),
+            raw,
+            gzip,
+            content_type,
+            created: Instant::now(),
+        };
+        self.total_bytes = self
+            .total_bytes
+            .saturating_add(entry.raw.len())
+            .saturating_add(entry.gzip.as_ref().map_or(0, bytes::Bytes::len));
+        self.entries.insert(key, entry);
+        self.evict();
+    }
+
+    fn remove(&mut self, key: &str) {
+        if let Some(entry) = self.entries.remove(key) {
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(entry.raw.len())
+                .saturating_sub(entry.gzip.as_ref().map_or(0, bytes::Bytes::len));
+        }
+    }
+
+    fn evict(&mut self) {
+        let now = Instant::now();
+        let expired = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| now.duration_since(entry.created) > STATIC_CACHE_TTL)
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        for key in expired {
+            self.remove(&key);
+        }
+        while self.total_bytes > STATIC_CACHE_MAX_TOTAL_BYTES {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.created)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.remove(&oldest);
+        }
+    }
+}
+
+fn compress_gzip(bytes: &[u8]) -> bytes::Bytes {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    if encoder.write_all(bytes).is_ok()
+        && let Ok(compressed) = encoder.finish()
+    {
+        return bytes::Bytes::from(compressed);
+    }
+    bytes::Bytes::new()
 }
 
 #[derive(Debug, Deserialize)]
@@ -138,18 +359,34 @@ pub fn serve_blocking(db: PathBuf, site: PathBuf, port: u16) -> Result<()> {
 }
 
 pub async fn serve(db: PathBuf, site: PathBuf, port: u16) -> Result<()> {
-    let conn =
-        Connection::open(&db).with_context(|| format!("open SQLite database {}", db.display()))?;
-    conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;")
-        .context("configure read-only connection")?;
+    let read_connections = std::env::var("HIRAETH_READ_CONNECTIONS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(4);
+    let read_pool = ReadPool::open(&db, read_connections)?;
+    let base_url = std::env::var("HIRAETH_BASE_URL")
+        .ok()
+        .map(|value| value.trim().trim_end_matches('/').to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "https://hiraeth.up.railway.app".to_string());
     let redirects = load_redirects(&site);
     let cover_cache = std::env::var("HIRAETH_COVER_CACHE_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("priv/static/covers/cache"));
     let cover_store = covers::configured_store()?;
     covers::boot_backfill(&db);
+    // Static delivery is the production shape. An explicit false/0/no/off
+    // keeps the old dynamic behaviour for debugging.
+    let static_first_enabled = std::env::var("HIRAETH_STATIC_FIRST")
+        .map(|value| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "false" | "0" | "no" | "off"
+            )
+        })
+        .unwrap_or(true);
     let state = AppState {
-        db: Arc::new(Mutex::new(conn)),
+        db: Arc::new(read_pool),
         db_path: db.clone(),
         site,
         assets: PathBuf::from("priv/static/assets"),
@@ -158,6 +395,9 @@ pub async fn serve(db: PathBuf, site: PathBuf, port: u16) -> Result<()> {
         cover_store,
         redirects: Arc::new(redirects),
         cache: Arc::new(Mutex::new(ResponseCache::new(512))),
+        static_first: static_first_enabled,
+        static_cache: Arc::new(Mutex::new(StaticResponseCache::new())),
+        base_url,
     };
 
     let app = Router::new()
@@ -237,10 +477,7 @@ async fn static_first(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    let enabled = std::env::var("HIRAETH_STATIC_FIRST")
-        .map(|value| matches!(value.trim(), "true" | "1" | "yes"))
-        .unwrap_or(false);
-    if !enabled
+    if !state.static_first
         || !matches!(
             *request.method(),
             axum::http::Method::GET | axum::http::Method::HEAD
@@ -248,6 +485,12 @@ async fn static_first(
     {
         return next.run(request).await;
     }
+    let is_head = request.method() == axum::http::Method::HEAD;
+    let wants_gzip = request
+        .headers()
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("gzip"));
     let path = request.uri().path();
     let dynamic_prefix = [
         "/api/", "/admin", "/ops", "/health", "/ready", "/covers/", "/assets/",
@@ -272,19 +515,62 @@ async fn static_first(
     } else if file.is_dir() || file.extension().is_none() {
         file.push("index.html");
     }
+    let cache_key = file.to_string_lossy().to_string();
+    if let Some((body, etag, content_type, gzipped)) = state
+        .static_cache
+        .lock()
+        .ok()
+        .and_then(|mut cache| cache.get(&cache_key, wants_gzip))
+    {
+        return static_response(body, &etag, content_type, gzipped, is_head);
+    }
     let Ok(body) = tokio::fs::read(&file).await else {
         return next.run(request).await;
     };
+    let bytes = bytes::Bytes::from(body);
+    let content_type = content_type(&file);
+    if let Ok(mut cache) = state.static_cache.lock() {
+        cache.put(cache_key.clone(), bytes.clone(), content_type);
+    }
+    let cached = state
+        .static_cache
+        .lock()
+        .ok()
+        .and_then(|mut cache| cache.get(&cache_key, wants_gzip))
+        .map(|(body, etag, _, gzipped)| (body, etag, gzipped));
+    let (body, etag, gzipped) = match cached {
+        Some(value) => value,
+        None => (bytes.clone(), format!("\"{}\"", sha256_hex(&bytes)), false),
+    };
+    static_response(body, &etag, content_type, gzipped, is_head)
+}
+
+fn static_response(
+    body: bytes::Bytes,
+    etag: &str,
+    content_type: &'static str,
+    gzipped: bool,
+    is_head: bool,
+) -> Response {
     let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(content_type(&file)),
-    );
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=60, stale-while-revalidate=300"),
     );
+    if let Ok(value) = HeaderValue::from_str(etag) {
+        headers.insert(header::ETAG, value);
+    }
+    headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    if gzipped {
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
     add_security_headers(&mut headers);
+    let body = if is_head {
+        Body::empty()
+    } else {
+        Body::from(body)
+    };
     (StatusCode::OK, headers, body).into_response()
 }
 
@@ -303,6 +589,22 @@ async fn compress_and_etag(request: Request<Body>, next: Next) -> Response {
     let response = next.run(request).await;
     if response.status() != StatusCode::OK {
         return response;
+    }
+    // The static cache may already be gzip-encoded; serve it as-is.
+    if response.headers().contains_key(header::CONTENT_ENCODING) {
+        let (mut parts, body) = response.into_parts();
+        add_security_headers(&mut parts.headers);
+        if let Some(etag) = parts
+            .headers
+            .get(header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+            && if_none_match.as_deref() == Some(etag.as_str())
+        {
+            parts.status = StatusCode::NOT_MODIFIED;
+            return Response::from_parts(parts, Body::empty());
+        }
+        return Response::from_parts(parts, body);
     }
     let content_type = response
         .headers()
@@ -323,11 +625,21 @@ async fn compress_and_etag(request: Request<Body>, next: Next) -> Response {
     let Ok(bytes) = to_bytes(body, usize::MAX).await else {
         return Response::from_parts(parts, Body::empty());
     };
-    let etag = format!("\"{}\"", sha256_hex(&bytes));
-    parts.headers.insert(
-        header::ETAG,
-        HeaderValue::from_str(&etag).unwrap_or_else(|_| HeaderValue::from_static("\"\"")),
-    );
+    let etag = if let Some(existing) = parts
+        .headers
+        .get(header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+    {
+        existing
+    } else {
+        let computed = format!("\"{}\"", sha256_hex(&bytes));
+        parts.headers.insert(
+            header::ETAG,
+            HeaderValue::from_str(&computed).unwrap_or_else(|_| HeaderValue::from_static("\"\"")),
+        );
+        computed
+    };
     if if_none_match.as_deref() == Some(etag.as_str()) {
         parts.status = StatusCode::NOT_MODIFIED;
         return Response::from_parts(parts, Body::empty());
@@ -434,6 +746,10 @@ fn embedded_asset(path: &str) -> Option<(&'static str, &'static str)> {
         )),
         "assets/js/shelf.js" => Some((
             include_str!("../../../../assets/js/shelf.js"),
+            "text/javascript; charset=utf-8",
+        )),
+        "assets/js/related.js" => Some((
+            include_str!("../../../../assets/js/related.js"),
             "text/javascript; charset=utf-8",
         )),
         "assets/static/catalog.js" => Some((
@@ -624,21 +940,39 @@ async fn health() -> Json<Value> {
 }
 
 async fn ready(State(state): State<AppState>) -> impl IntoResponse {
+    let site_ready = state.site.join("index.html").is_file();
+    let fetchd_configured = std::env::var("FETCHD_URL")
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty());
+    let admin_configured = std::env::var("HIRAETH_ADMIN_PASSWORD")
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty());
+    let db = state.db.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let conn = state.db.lock().map_err(|_| "database lock poisoned")?;
+        let conn = db.acquire().map_err(|_| "database lock poisoned")?;
         conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
             .map_err(|_| "database query failed")?;
         Ok::<_, &'static str>(())
     })
     .await;
 
-    match result {
-        Ok(Ok(())) => (StatusCode::OK, Json(json!({"status": "ready"}))),
-        _ => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"status": "unavailable"})),
-        ),
-    }
+    let db_ready = matches!(result, Ok(Ok(())));
+    let ready = db_ready && site_ready;
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        Json(json!({
+            "status": if ready { "ready" } else { "unavailable" },
+            "db": db_ready,
+            "site": site_ready,
+            "fetchd_configured": fetchd_configured,
+            "admin_configured": admin_configured,
+        })),
+    )
 }
 
 async fn ops(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -1690,6 +2024,45 @@ fn html_response(status: StatusCode, body: String) -> (StatusCode, HeaderMap, St
     (status, headers, body)
 }
 
+fn json_bytes_response(bytes: bytes::Bytes, etag: &str) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    if let Ok(value) = HeaderValue::from_str(etag) {
+        headers.insert(header::ETAG, value);
+    }
+    (StatusCode::OK, headers, Body::from(bytes)).into_response()
+}
+
+fn cache_json_response(state: &AppState, key: String, value: &Value) -> (bytes::Bytes, String) {
+    let bytes = bytes::Bytes::from(serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec()));
+    let etag = format!("\"{}\"", sha256_hex(&bytes));
+    if let Ok(mut cache) = state.cache.lock() {
+        cache.put(key, bytes.clone());
+    }
+    (bytes, etag)
+}
+
+fn cache_bytes_response(
+    state: &AppState,
+    key: String,
+    bytes: bytes::Bytes,
+) -> (bytes::Bytes, String) {
+    let etag = format!("\"{}\"", sha256_hex(&bytes));
+    if let Ok(mut cache) = state.cache.lock() {
+        cache.put(key, bytes.clone());
+    }
+    (bytes, etag)
+}
+
+fn cached_json(state: &AppState, key: &str) -> Option<Response> {
+    let mut cache = state.cache.lock().ok()?;
+    let cached = cache.get(key)?;
+    Some(json_bytes_response(cached.bytes, &cached.etag))
+}
+
 fn unauthorized() -> (StatusCode, HeaderMap, String) {
     let (status, mut headers, body) =
         html_response(StatusCode::UNAUTHORIZED, "unauthorized".into());
@@ -1708,7 +2081,7 @@ where
     let db = state.db.clone();
     tokio::task::spawn_blocking(move || {
         let conn = db
-            .lock()
+            .acquire()
             .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
         work(&conn)
     })
@@ -1915,7 +2288,7 @@ async fn page_shelf(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn page_publishers(State(state): State<AppState>) -> impl IntoResponse {
-    match with_db(&state, publisher_summaries).await {
+    match with_db(&state, publisher_index).await {
         Ok(publishers) => {
             let html = layout::page(layout::Doc::new(
                 "Publishers",
@@ -2289,7 +2662,8 @@ async fn page_edition(
 }
 
 async fn page_sitemap(State(state): State<AppState>) -> impl IntoResponse {
-    match with_db(&state, sitemap_body).await {
+    let base_url = state.base_url.clone();
+    match with_db(&state, move |conn| sitemap_body(conn, &base_url)).await {
         Ok(body) => {
             let mut headers = HeaderMap::new();
             headers.insert(
@@ -2305,7 +2679,7 @@ async fn page_sitemap(State(state): State<AppState>) -> impl IntoResponse {
     }
 }
 
-async fn page_robots() -> impl IntoResponse {
+async fn page_robots(State(state): State<AppState>) -> impl IntoResponse {
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
@@ -2314,8 +2688,10 @@ async fn page_robots() -> impl IntoResponse {
     (
         StatusCode::OK,
         headers,
-        "User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /ops\nSitemap: https://hiraeth.up.railway.app/sitemap.xml\n"
-            .to_string(),
+        format!(
+            "User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /ops\nSitemap: {}/sitemap.xml\n",
+            state.base_url.trim_end_matches('/')
+        ),
     )
 }
 
@@ -2325,16 +2701,14 @@ async fn books(State(state): State<AppState>, Query(query): Query<BookQuery>) ->
     let search = query.q.unwrap_or_default().trim().to_string();
     let sort = query.sort.unwrap_or_else(|| "newest".to_string());
     let cache_key = format!("books:{page}:{page_size}:{search}:{sort}");
-    if let Ok(mut cache) = state.cache.lock()
-        && let Some(cached) = cache.get(&cache_key)
-    {
-        return (StatusCode::OK, Json(cached));
+    if let Some(response) = cached_json(&state, &cache_key) {
+        return response;
     }
     let db = state.db.clone();
 
     let result = tokio::task::spawn_blocking(move || {
         let conn = db
-            .lock()
+            .acquire()
             .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
         list_books(&conn, page, page_size, &search, &sort)
     })
@@ -2342,10 +2716,8 @@ async fn books(State(state): State<AppState>, Query(query): Query<BookQuery>) ->
 
     match result {
         Ok(Ok(payload)) => {
-            if let Ok(mut cache) = state.cache.lock() {
-                cache.put(cache_key, payload.clone());
-            }
-            (StatusCode::OK, Json(payload))
+            let (bytes, etag) = cache_json_response(&state, cache_key, &payload);
+            json_bytes_response(bytes, &etag)
         }
         Ok(Err(error)) => {
             eprintln!("api books error: {error:#}");
@@ -2353,6 +2725,7 @@ async fn books(State(state): State<AppState>, Query(query): Query<BookQuery>) ->
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(error_payload("internal_error", "book query failed")),
             )
+                .into_response()
         }
         Err(error) => {
             eprintln!("api books join error: {error}");
@@ -2360,6 +2733,7 @@ async fn books(State(state): State<AppState>, Query(query): Query<BookQuery>) ->
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(error_payload("internal_error", "book query failed")),
             )
+                .into_response()
         }
     }
 }
@@ -2367,14 +2741,12 @@ async fn books(State(state): State<AppState>, Query(query): Query<BookQuery>) ->
 async fn book(State(state): State<AppState>, Path(slug): Path<String>) -> impl IntoResponse {
     let db = state.db.clone();
     let cache_key = format!("book:{slug}");
-    if let Ok(mut cache) = state.cache.lock()
-        && let Some(cached) = cache.get(&cache_key)
-    {
-        return (StatusCode::OK, Json(json!({"data": cached})));
+    if let Some(response) = cached_json(&state, &cache_key) {
+        return response;
     }
     let result = tokio::task::spawn_blocking(move || {
         let conn = db
-            .lock()
+            .acquire()
             .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
         one_book(&conn, &slug)
     })
@@ -2382,21 +2754,22 @@ async fn book(State(state): State<AppState>, Path(slug): Path<String>) -> impl I
 
     match result {
         Ok(Ok(Some(payload))) => {
-            if let Ok(mut cache) = state.cache.lock() {
-                cache.put(cache_key, payload.clone());
-            }
-            (StatusCode::OK, Json(json!({"data": payload})))
+            let value = json!({"data": payload});
+            let (bytes, etag) = cache_json_response(&state, cache_key, &value);
+            json_bytes_response(bytes, &etag)
         }
         Ok(Ok(None)) => (
             StatusCode::NOT_FOUND,
             Json(error_payload("not_found", "book not found")),
-        ),
+        )
+            .into_response(),
         Ok(Err(error)) => {
             eprintln!("api book error: {error:#}");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(error_payload("internal_error", "book query failed")),
             )
+                .into_response()
         }
         Err(error) => {
             eprintln!("api book join error: {error}");
@@ -2404,6 +2777,7 @@ async fn book(State(state): State<AppState>, Path(slug): Path<String>) -> impl I
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(error_payload("internal_error", "book query failed")),
             )
+                .into_response()
         }
     }
 }
@@ -2415,30 +2789,27 @@ async fn publishers(
     let page = query.page.unwrap_or(1).clamp(1, 10_000);
     let page_size = query.page_size.unwrap_or(24).clamp(1, 100);
     let cache_key = format!("publishers:{page}:{page_size}");
-    if let Ok(mut cache) = state.cache.lock()
-        && let Some(cached) = cache.get(&cache_key)
-    {
-        return (StatusCode::OK, Json(cached));
+    if let Some(response) = cached_json(&state, &cache_key) {
+        return response;
     }
     let db = state.db.clone();
     let result = tokio::task::spawn_blocking(move || {
         let conn = db
-            .lock()
+            .acquire()
             .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
         list_publishers(&conn, page, page_size)
     })
     .await;
     match result {
         Ok(Ok(payload)) => {
-            if let Ok(mut cache) = state.cache.lock() {
-                cache.put(cache_key, payload.clone());
-            }
-            (StatusCode::OK, Json(payload))
+            let (bytes, etag) = cache_json_response(&state, cache_key, &payload);
+            json_bytes_response(bytes, &etag)
         }
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(error_payload("internal_error", "publisher query failed")),
-        ),
+        )
+            .into_response(),
     }
 }
 
@@ -2447,34 +2818,32 @@ async fn publisher_show(
     Path(slug): Path<String>,
 ) -> impl IntoResponse {
     let cache_key = format!("publisher-show:{slug}");
-    if let Ok(mut cache) = state.cache.lock()
-        && let Some(cached) = cache.get(&cache_key)
-    {
-        return (StatusCode::OK, Json(json!({"data": cached})));
+    if let Some(response) = cached_json(&state, &cache_key) {
+        return response;
     }
     let db = state.db.clone();
     let result = tokio::task::spawn_blocking(move || {
         let conn = db
-            .lock()
+            .acquire()
             .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
         load_publisher_detail(&conn, &slug)
     })
     .await;
     match result {
         Ok(Ok(Some(payload))) => {
-            if let Ok(mut cache) = state.cache.lock() {
-                cache.put(cache_key, payload.clone());
-            }
-            (StatusCode::OK, Json(json!({"data": payload})))
+            let (bytes, etag) = cache_bytes_response(&state, cache_key, payload);
+            json_bytes_response(bytes, &etag)
         }
         Ok(Ok(None)) => (
             StatusCode::NOT_FOUND,
             Json(error_payload("not_found", "publisher not found")),
-        ),
+        )
+            .into_response(),
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(error_payload("internal_error", "publisher query failed")),
-        ),
+        )
+            .into_response(),
     }
 }
 
@@ -2485,30 +2854,27 @@ async fn series_list(
     let page = query.page.unwrap_or(1).clamp(1, 10_000);
     let page_size = query.page_size.unwrap_or(24).clamp(1, 100);
     let cache_key = format!("series:{page}:{page_size}");
-    if let Ok(mut cache) = state.cache.lock()
-        && let Some(cached) = cache.get(&cache_key)
-    {
-        return (StatusCode::OK, Json(cached));
+    if let Some(response) = cached_json(&state, &cache_key) {
+        return response;
     }
     let db = state.db.clone();
     let result = tokio::task::spawn_blocking(move || {
         let conn = db
-            .lock()
+            .acquire()
             .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
         list_series(&conn, page, page_size)
     })
     .await;
     match result {
         Ok(Ok(payload)) => {
-            if let Ok(mut cache) = state.cache.lock() {
-                cache.put(cache_key, payload.clone());
-            }
-            (StatusCode::OK, Json(payload))
+            let (bytes, etag) = cache_json_response(&state, cache_key, &payload);
+            json_bytes_response(bytes, &etag)
         }
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(error_payload("internal_error", "series query failed")),
-        ),
+        )
+            .into_response(),
     }
 }
 
@@ -2519,63 +2885,59 @@ async fn contributors(
     let page = query.page.unwrap_or(1).clamp(1, 10_000);
     let page_size = query.page_size.unwrap_or(24).clamp(1, 100);
     let cache_key = format!("contributors:{page}:{page_size}");
-    if let Ok(mut cache) = state.cache.lock()
-        && let Some(cached) = cache.get(&cache_key)
-    {
-        return (StatusCode::OK, Json(cached));
+    if let Some(response) = cached_json(&state, &cache_key) {
+        return response;
     }
     let db = state.db.clone();
     let result = tokio::task::spawn_blocking(move || {
         let conn = db
-            .lock()
+            .acquire()
             .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
         list_contributors(&conn, page, page_size)
     })
     .await;
     match result {
         Ok(Ok(payload)) => {
-            if let Ok(mut cache) = state.cache.lock() {
-                cache.put(cache_key, payload.clone());
-            }
-            (StatusCode::OK, Json(payload))
+            let (bytes, etag) = cache_json_response(&state, cache_key, &payload);
+            json_bytes_response(bytes, &etag)
         }
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(error_payload("internal_error", "contributor query failed")),
-        ),
+        )
+            .into_response(),
     }
 }
 
 async fn series_show(State(state): State<AppState>, Path(slug): Path<String>) -> impl IntoResponse {
     let cache_key = format!("series-show:{slug}");
-    if let Ok(mut cache) = state.cache.lock()
-        && let Some(cached) = cache.get(&cache_key)
-    {
-        return (StatusCode::OK, Json(json!({"data": cached})));
+    if let Some(response) = cached_json(&state, &cache_key) {
+        return response;
     }
     let db = state.db.clone();
     let result = tokio::task::spawn_blocking(move || {
         let conn = db
-            .lock()
+            .acquire()
             .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
         load_series_detail(&conn, &slug)
     })
     .await;
     match result {
         Ok(Ok(Some(payload))) => {
-            if let Ok(mut cache) = state.cache.lock() {
-                cache.put(cache_key, payload.clone());
-            }
-            (StatusCode::OK, Json(json!({"data": payload})))
+            let value = json!({"data": payload});
+            let (bytes, etag) = cache_json_response(&state, cache_key, &value);
+            json_bytes_response(bytes, &etag)
         }
         Ok(Ok(None)) => (
             StatusCode::NOT_FOUND,
             Json(error_payload("not_found", "series not found")),
-        ),
+        )
+            .into_response(),
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(error_payload("internal_error", "series query failed")),
-        ),
+        )
+            .into_response(),
     }
 }
 
@@ -2584,34 +2946,33 @@ async fn contributor_show(
     Path(slug): Path<String>,
 ) -> impl IntoResponse {
     let cache_key = format!("contributor-show:{slug}");
-    if let Ok(mut cache) = state.cache.lock()
-        && let Some(cached) = cache.get(&cache_key)
-    {
-        return (StatusCode::OK, Json(json!({"data": cached})));
+    if let Some(response) = cached_json(&state, &cache_key) {
+        return response;
     }
     let db = state.db.clone();
     let result = tokio::task::spawn_blocking(move || {
         let conn = db
-            .lock()
+            .acquire()
             .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
         load_contributor_detail(&conn, &slug)
     })
     .await;
     match result {
         Ok(Ok(Some(payload))) => {
-            if let Ok(mut cache) = state.cache.lock() {
-                cache.put(cache_key, payload.clone());
-            }
-            (StatusCode::OK, Json(json!({"data": payload})))
+            let value = json!({"data": payload});
+            let (bytes, etag) = cache_json_response(&state, cache_key, &value);
+            json_bytes_response(bytes, &etag)
         }
         Ok(Ok(None)) => (
             StatusCode::NOT_FOUND,
             Json(error_payload("not_found", "contributor not found")),
-        ),
+        )
+            .into_response(),
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(error_payload("internal_error", "contributor query failed")),
-        ),
+        )
+            .into_response(),
     }
 }
 
@@ -2620,34 +2981,33 @@ async fn edition_show(
     Path(slug): Path<String>,
 ) -> impl IntoResponse {
     let cache_key = format!("edition-show:{slug}");
-    if let Ok(mut cache) = state.cache.lock()
-        && let Some(cached) = cache.get(&cache_key)
-    {
-        return (StatusCode::OK, Json(json!({"data": cached})));
+    if let Some(response) = cached_json(&state, &cache_key) {
+        return response;
     }
     let db = state.db.clone();
     let result = tokio::task::spawn_blocking(move || {
         let conn = db
-            .lock()
+            .acquire()
             .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
         load_edition(&conn, &slug)
     })
     .await;
     match result {
         Ok(Ok(Some(payload))) => {
-            if let Ok(mut cache) = state.cache.lock() {
-                cache.put(cache_key, payload.clone());
-            }
-            (StatusCode::OK, Json(json!({"data": payload})))
+            let value = json!({"data": payload});
+            let (bytes, etag) = cache_json_response(&state, cache_key, &value);
+            json_bytes_response(bytes, &etag)
         }
         Ok(Ok(None)) => (
             StatusCode::NOT_FOUND,
             Json(error_payload("not_found", "edition not found")),
-        ),
+        )
+            .into_response(),
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(error_payload("internal_error", "edition query failed")),
-        ),
+        )
+            .into_response(),
     }
 }
 
@@ -2902,15 +3262,16 @@ fn filter_clauses(filters: &BrowseFilters) -> (Vec<String>, Vec<rusqlite::types:
 
     if let Some(q) = search_term(&filters.q) {
         clauses.push(
-            "w.id IN (SELECT work_id FROM work_search WHERE lower(search_text) LIKE ?)".to_string(),
+            "w.id IN (SELECT work_id FROM work_search WHERE lower(search_text) LIKE ? ESCAPE '\\')"
+                .to_string(),
         );
         values.push(rusqlite::types::Value::Text(q));
     }
     if !text(&filters.publisher).is_empty() {
-        let needle = format!("%{}%", filters.publisher.to_lowercase());
+        let needle = like_contains(&filters.publisher);
         clauses.push(
             "EXISTS (SELECT 1 FROM editions e JOIN publishers p ON p.id = e.publisher_id
-                     WHERE e.work_id = w.id AND (p.slug = ? OR lower(p.name) LIKE ?))"
+                     WHERE e.work_id = w.id AND (p.slug = ? OR lower(p.name) LIKE ? ESCAPE '\\'))"
                 .to_string(),
         );
         values.push(rusqlite::types::Value::Text(filters.publisher.clone()));
@@ -2924,10 +3285,10 @@ fn filter_clauses(filters: &BrowseFilters) -> (Vec<String>, Vec<rusqlite::types:
         values.push(rusqlite::types::Value::Text(filters.role.to_lowercase()));
     }
     if !text(&filters.contributor).is_empty() {
-        let needle = format!("%{}%", filters.contributor.to_lowercase());
+        let needle = like_contains(&filters.contributor);
         clauses.push(
             "EXISTS (SELECT 1 FROM contributions c JOIN contributors ct ON ct.id = c.contributor_id
-                     WHERE c.work_id = w.id AND (ct.slug = ? OR lower(ct.display_name) LIKE ?))"
+                     WHERE c.work_id = w.id AND (ct.slug = ? OR lower(ct.display_name) LIKE ? ESCAPE '\\'))"
                 .to_string(),
         );
         values.push(rusqlite::types::Value::Text(filters.contributor.clone()));
@@ -2949,17 +3310,16 @@ fn filter_clauses(filters: &BrowseFilters) -> (Vec<String>, Vec<rusqlite::types:
         ));
     }
     if !text(&filters.subject).is_empty() {
-        clauses.push("lower(w.subjects_json) LIKE ?".to_string());
-        values.push(rusqlite::types::Value::Text(format!(
-            "%{}%",
-            filters.subject.to_lowercase()
+        clauses.push("lower(w.subjects_json) LIKE ? ESCAPE '\\'".to_string());
+        values.push(rusqlite::types::Value::Text(like_contains(
+            &filters.subject,
         )));
     }
     if !text(&filters.series).is_empty() {
-        let needle = format!("%{}%", filters.series.to_lowercase());
+        let needle = like_contains(&filters.series);
         clauses.push(
             "EXISTS (SELECT 1 FROM series_memberships sm JOIN series s ON s.id = sm.series_id
-                     WHERE sm.work_id = w.id AND (s.slug = ? OR lower(s.title) LIKE ?))"
+                     WHERE sm.work_id = w.id AND (s.slug = ? OR lower(s.title) LIKE ? ESCAPE '\\'))"
                 .to_string(),
         );
         values.push(rusqlite::types::Value::Text(filters.series.clone()));
@@ -2987,7 +3347,16 @@ fn search_term(value: &str) -> Option<String> {
     if trimmed.is_empty() || !trimmed.chars().any(char::is_alphanumeric) {
         return None;
     }
-    Some(format!("%{}%", trimmed.to_lowercase()))
+    Some(like_contains(trimmed))
+}
+
+fn like_contains(value: &str) -> String {
+    let escaped = value
+        .trim()
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{}%", escaped.to_lowercase())
 }
 
 fn order_clause(sort: &str) -> &'static str {
@@ -3010,13 +3379,10 @@ fn order_clause(sort: &str) -> &'static str {
 }
 
 fn load_books(conn: &Connection, slugs: &[String]) -> Result<Vec<RenderBook>> {
-    let mut books = Vec::with_capacity(slugs.len());
-    for slug in slugs {
-        if let Some(value) = load_book(conn, slug)? {
-            books.push(RenderBook::from_value(&value));
-        }
-    }
-    Ok(books)
+    Ok(load_books_bulk(conn, slugs)?
+        .iter()
+        .map(RenderBook::from_value)
+        .collect())
 }
 
 fn related_books(conn: &Connection, book: &RenderBook) -> Result<Vec<RenderBook>> {
@@ -3031,9 +3397,8 @@ fn related_books(conn: &Connection, book: &RenderBook) -> Result<Vec<RenderBook>
          WHERE p.slug = ?1 AND w.is_book = 1
            AND (CASE WHEN w.public_slug = '' THEN w.slug ELSE w.public_slug END) <> ?2
          GROUP BY w.id, w.slug
-         ORDER BY (SELECT MAX(e2.published_on) FROM editions e2 WHERE e2.work_id = w.id) DESC NULLS LAST,
-                  w.title COLLATE NOCASE
-         LIMIT 4",
+         ORDER BY random()
+         LIMIT 8",
     )?;
     let slugs = statement
         .query_map(params![publisher_slug, book.slug], |row| {
@@ -3064,70 +3429,175 @@ fn publisher_summaries(conn: &Connection) -> Result<Vec<PublisherSummary>> {
     Ok(summaries)
 }
 
+/// Publisher index summaries with one cached cover sample per press.
+///
+/// `publisher_summaries` stays cheap for navigation and API payloads; this
+/// function is the HTML/export view that fills the press card artwork.
+fn publisher_index(conn: &Connection) -> Result<Vec<PublisherSummary>> {
+    let mut publishers = publisher_summaries(conn)?;
+    let samples = publisher_samples(conn)?;
+    for publisher in &mut publishers {
+        publisher.sample = samples.get(&publisher.slug).cloned();
+    }
+    Ok(publishers)
+}
+
+fn publisher_samples(conn: &Connection) -> Result<HashMap<String, RenderBook>> {
+    let mut statement = conn.prepare(
+        "SELECT p.slug AS publisher_slug, w.id AS work_id, w.title AS title,
+                CASE WHEN w.public_slug = '' THEN w.slug ELSE w.public_slug END AS work_slug,
+                MAX(e.published_on) AS latest
+         FROM publishers p
+         JOIN editions e ON e.publisher_id = p.id
+         JOIN works w ON w.id = e.work_id
+         WHERE w.is_book = 1
+         GROUP BY p.id, w.id
+         ORDER BY p.slug, latest DESC, w.title COLLATE NOCASE",
+    )?;
+    let mut candidates: HashMap<String, Vec<(Vec<u8>, String, String)>> = HashMap::new();
+    let mapped = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Vec<u8>>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+        ))
+    })?;
+    for row in mapped {
+        let (publisher_slug, work_id, work_slug, title) = row?;
+        let entry = candidates.entry(publisher_slug).or_default();
+        if entry.len() < 5 {
+            entry.push((work_id, work_slug, title));
+        }
+    }
+
+    let candidate_ids = candidates
+        .values()
+        .flatten()
+        .map(|(work_id, _, _)| work_id.clone())
+        .collect::<Vec<_>>();
+    let covers = hiraeth_store::covers::selected_covers_for_works(conn, &candidate_ids)?;
+    let mut samples = HashMap::new();
+    for (publisher_slug, works) in candidates {
+        for (work_id, work_slug, title) in works {
+            let Some(cover) = covers.get(&work_id) else {
+                continue;
+            };
+            let value = json!({
+                "slug": work_slug,
+                "title": title,
+                "cover": selected_cover_json(cover.clone()),
+            });
+            samples.insert(publisher_slug, RenderBook::from_value(&value));
+            break;
+        }
+    }
+    Ok(samples)
+}
+
+fn publisher_header(conn: &Connection, slug: &str) -> Result<Option<(String, i64)>> {
+    conn.query_row(
+        "SELECT p.name, COUNT(DISTINCT e.work_id)
+         FROM publishers p
+         JOIN editions e ON e.publisher_id = p.id
+         WHERE p.slug = ?1
+         GROUP BY p.id, p.name",
+        params![slug],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn publisher_series(conn: &Connection, slug: &str) -> Result<Vec<SeriesSummary>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT s.title, s.slug, COUNT(DISTINCT sm.work_id)
+         FROM series s
+         JOIN series_memberships sm ON sm.series_id = s.id
+         JOIN works w ON w.id = sm.work_id
+         JOIN editions e ON e.work_id = w.id
+         JOIN publishers p ON p.id = e.publisher_id
+         WHERE p.slug = ?1
+         GROUP BY s.id, s.title, s.slug
+         ORDER BY COUNT(DISTINCT sm.work_id) DESC, s.title",
+    )?;
+    let mapped = statement.query_map(params![slug], |row| {
+        Ok(SeriesSummary {
+            title: row.get(0)?,
+            slug: row.get(1)?,
+            editions_count: row.get(2)?,
+            ..SeriesSummary::default()
+        })
+    })?;
+    Ok(mapped.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn publisher_formats(conn: &Connection, slug: &str) -> Result<usize> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(DISTINCT e.format)
+         FROM editions e
+         JOIN publishers p ON p.id = e.publisher_id
+         WHERE p.slug = ?1",
+        params![slug],
+        |row| row.get(0),
+    )?;
+    Ok(usize::try_from(count).unwrap_or(0))
+}
+
 fn publisher_payload(conn: &Connection, slug: &str) -> Result<Option<PublisherPayload>> {
-    let Some(value) = load_publisher_detail(conn, slug)? else {
+    let Some((name, editions_count)) = publisher_header(conn, slug)? else {
         return Ok(None);
     };
-    let mut publisher = PublisherSummary::from_value(&value);
-    publisher.sample = value
-        .get("editions")
-        .and_then(Value::as_array)
-        .and_then(|items| items.first())
-        .map(RenderBook::from_value)
-        .filter(|book| book.cover.is_some())
-        .map(|book| RenderBook {
-            slug: format!("press-sample-{slug}"),
-            title: book.title,
-            cover: book.cover,
-            ..RenderBook::default()
-        });
-    let books = value
-        .get("editions")
-        .and_then(Value::as_array)
-        .map(|items| items.iter().map(RenderBook::from_value).collect())
-        .unwrap_or_default();
-    let series = value
-        .get("groupings")
-        .and_then(|groupings| groupings.get("series"))
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .map(|item| SeriesSummary {
-                    slug: item
-                        .get("slug")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    title: item
-                        .get("label")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    editions_count: item.get("count").and_then(Value::as_i64).unwrap_or(0),
-                    ..SeriesSummary::default()
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let formats = value
-        .get("groupings")
-        .and_then(|groupings| groupings.get("formats"))
-        .and_then(Value::as_array)
-        .map(|items| items.len())
-        .unwrap_or(0);
+    let mut statement = conn.prepare_cached(
+        "SELECT CASE WHEN w.public_slug = '' THEN w.slug ELSE w.public_slug END AS slug
+         FROM works w
+         JOIN editions e ON e.work_id = w.id
+         JOIN publishers p ON p.id = e.publisher_id
+         WHERE p.slug = ?1
+         GROUP BY w.id, w.slug
+         ORDER BY MAX(e.published_on) DESC, w.title COLLATE NOCASE
+         LIMIT 24",
+    )?;
+    let mapped = statement.query_map(params![slug], |row| row.get::<_, String>(0))?;
+    let slugs = mapped.collect::<rusqlite::Result<Vec<_>>>()?;
+    let books = load_books(conn, &slugs)?;
+    let sample = books.iter().find(|book| book.cover.is_some()).cloned();
+    let publisher = PublisherSummary {
+        name,
+        slug: slug.to_string(),
+        editions_count,
+        sample,
+        ..PublisherSummary::default()
+    };
+    let series = publisher_series(conn, slug)?;
+    let formats = publisher_formats(conn, slug)?;
     let publishers = publisher_summaries(conn)?;
     let index = publishers.iter().position(|item| item.slug == slug);
     Ok(Some((publisher, books, series, formats, publishers, index)))
 }
 
 fn series_summaries(conn: &Connection) -> Result<Vec<SeriesSummary>> {
-    let value = list_series(conn, 1, 100)?;
-    Ok(value
-        .get("data")
-        .and_then(Value::as_array)
-        .map(|items| items.iter().map(SeriesSummary::from_value).collect())
-        .unwrap_or_default())
+    let mut statement = conn.prepare_cached(
+        "SELECT s.title, s.slug, p.name, p.slug,
+                (SELECT COUNT(DISTINCT sm.work_id) FROM series_memberships sm
+                  WHERE sm.series_id = s.id) AS editions_count
+         FROM series s
+         LEFT JOIN publishers p ON p.id = s.publisher_id
+         WHERE EXISTS (SELECT 1 FROM series_memberships sm WHERE sm.series_id = s.id)
+         ORDER BY lower(s.title), s.slug
+         LIMIT 500",
+    )?;
+    let mapped = statement.query_map([], |row| {
+        Ok(SeriesSummary {
+            title: row.get(0)?,
+            slug: row.get(1)?,
+            publisher: row.get(2)?,
+            publisher_slug: row.get(3)?,
+            editions_count: row.get(4)?,
+            ..SeriesSummary::default()
+        })
+    })?;
+    Ok(mapped.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 fn contributor_summaries(conn: &Connection, role: Option<&str>) -> Result<Vec<ContributorSummary>> {
@@ -3171,7 +3641,7 @@ fn contributor_summaries(conn: &Connection, role: Option<&str>) -> Result<Vec<Co
     Ok(summaries)
 }
 
-fn sitemap_body(conn: &Connection) -> Result<String> {
+fn sitemap_body(conn: &Connection, base_url: &str) -> Result<String> {
     let mut urls = vec![
         "/".to_string(),
         "/browse".to_string(),
@@ -3202,14 +3672,13 @@ fn sitemap_body(conn: &Connection) -> Result<String> {
     for slug in statement.query_map([], |row| row.get::<_, String>(0))? {
         urls.push(format!("/contributors/{}", slug?));
     }
-    const BASE: &str = "https://hiraeth.up.railway.app";
     let mut body = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n",
     );
     for url in urls {
         body.push_str(&format!(
             "<url><loc>{}{}</loc></url>\n",
-            BASE,
+            base_url.trim_end_matches('/'),
             escape_html(&url)
         ));
     }
@@ -3226,7 +3695,7 @@ fn list_books(
 ) -> Result<Value> {
     let offset = i64::from((page - 1) * page_size);
     let limit = i64::from(page_size);
-    let pattern = format!("%{}%", search.to_lowercase());
+    let pattern = like_contains(search);
 
     let (total, slugs) = if search.is_empty() {
         let total: i64 = conn.query_row("SELECT COUNT(*) FROM works", [], |row| row.get(0))?;
@@ -3238,7 +3707,7 @@ fn list_books(
         let mapped = statement.query_map(params![limit, offset], |row| row.get::<_, String>(0))?;
         (total, mapped.collect::<rusqlite::Result<Vec<_>>>()?)
     } else {
-        let filter = "WHERE lower(title) LIKE ?1 OR lower(slug) LIKE ?1";
+        let filter = "WHERE lower(title) LIKE ?1 ESCAPE '\\' OR lower(slug) LIKE ?1 ESCAPE '\\'";
         let total: i64 = conn.query_row(
             &format!("SELECT COUNT(*) FROM works {filter}"),
             params![pattern],
@@ -3254,12 +3723,7 @@ fn list_books(
         (total, mapped.collect::<rusqlite::Result<Vec<_>>>()?)
     };
 
-    let mut rows = Vec::with_capacity(slugs.len());
-    for slug in slugs {
-        if let Some(book) = load_book(conn, &slug)? {
-            rows.push(book);
-        }
-    }
+    let rows = load_books_bulk(conn, &slugs)?;
     let total_pages = ((total as u64).div_ceil(u64::from(page_size))).max(1);
     Ok(json!({
         "data": rows,
@@ -3316,7 +3780,7 @@ fn list_publishers(conn: &Connection, page: u32, page_size: u32) -> Result<Value
     }))
 }
 
-fn load_publisher_detail(conn: &Connection, slug: &str) -> Result<Option<Value>> {
+fn load_publisher_detail(conn: &Connection, slug: &str) -> Result<Option<bytes::Bytes>> {
     let Some((publisher_id, name, slug)) = conn
         .query_row(
             "SELECT id, name, slug FROM publishers WHERE slug = ?1",
@@ -3353,13 +3817,6 @@ fn load_publisher_detail(conn: &Connection, slug: &str) -> Result<Option<Value>>
     )?;
     let mapped = statement.query_map(params![&slug], |row| row.get::<_, String>(0))?;
     let slugs = mapped.collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut editions = Vec::with_capacity(slugs.len());
-    for work_slug in slugs {
-        if let Some(book) = load_book(conn, &work_slug)? {
-            editions.push(book);
-        }
-    }
-
     let mut formats_statement = conn.prepare_cached(
         "SELECT e.format, COUNT(*)
          FROM editions e
@@ -3437,7 +3894,7 @@ fn load_publisher_detail(conn: &Connection, slug: &str) -> Result<Option<Value>>
         })
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
-    Ok(Some(json!({
+    let header = json!({
         "id": uuid_text(&publisher_id),
         "name": name,
         "slug": slug,
@@ -3452,8 +3909,26 @@ fn load_publisher_detail(conn: &Connection, slug: &str) -> Result<Option<Value>>
             "translations": [{"label": "translated works", "count": translation_count, "slug": Value::Null}],
             "contributor_roles": roles,
         },
-        "editions": editions,
-    })))
+    });
+    let estimated = usize::try_from(editions_count)
+        .unwrap_or(0)
+        .saturating_mul(1024);
+    let mut out = Vec::with_capacity(estimated);
+    out.extend_from_slice(b"{\"data\":");
+    out.extend_from_slice(&serde_json::to_vec(&header)?);
+    out.pop();
+    out.extend_from_slice(b",\"editions\":[");
+    let mut first = true;
+    for_each_book(conn, &slugs, |value| {
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        serde_json::to_writer(&mut out, &value)?;
+        Ok(())
+    })?;
+    out.extend_from_slice(b"]}}");
+    Ok(Some(bytes::Bytes::from(out)))
 }
 
 fn list_series(conn: &Connection, page: u32, page_size: u32) -> Result<Value> {
@@ -3627,12 +4102,7 @@ fn load_series_detail(conn: &Connection, slug: &str) -> Result<Option<Value>> {
     )?;
     let mapped = statement.query_map(params![&id], |row| row.get::<_, String>(0))?;
     let slugs = mapped.collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut editions = Vec::with_capacity(slugs.len());
-    for slug in slugs {
-        if let Some(book) = load_book(conn, &slug)? {
-            editions.push(book);
-        }
-    }
+    let editions = load_books_bulk(conn, &slugs)?;
     Ok(Some(json!({
         "id": uuid_text(&id),
         "title": title,
@@ -3685,12 +4155,7 @@ fn load_contributor_detail(conn: &Connection, slug: &str) -> Result<Option<Value
     )?;
     let mapped = books_statement.query_map(params![&id], |row| row.get::<_, String>(0))?;
     let slugs = mapped.collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut books = Vec::with_capacity(slugs.len());
-    for slug in slugs {
-        if let Some(book) = load_book(conn, &slug)? {
-            books.push(book);
-        }
-    }
+    let books = load_books_bulk(conn, &slugs)?;
     let books_count = books.len();
     Ok(Some(json!({
         "id": uuid_text(&id),
@@ -4029,6 +4494,10 @@ pub fn export_site(db_path: &FsPath, out: &FsPath, base_url: &str) -> Result<Val
             include_str!("../../../../assets/js/shelf.js"),
         ),
         (
+            "assets/js/related.js",
+            include_str!("../../../../assets/js/related.js"),
+        ),
+        (
             "assets/js/catalog-static.js",
             include_str!("../../../../assets/static/catalog.js"),
         ),
@@ -4062,7 +4531,7 @@ pub fn export_site(db_path: &FsPath, out: &FsPath, base_url: &str) -> Result<Val
 
     let filters = BrowseFilters::default();
     let (browse_books, browse_links) = query_books(&conn, &filters, 1)?;
-    let publishers = publisher_summaries(&conn)?;
+    let publishers = publisher_index(&conn)?;
     let series = series_summaries(&conn)?;
     html_bytes += write_export_page(
         out,
@@ -4629,12 +5098,7 @@ fn load_export_corpus(conn: &Connection) -> Result<ExportCorpus> {
                 .then_with(|| books[a].slug.cmp(&books[b].slug))
         });
         for &index in &group {
-            related[index] = group
-                .iter()
-                .copied()
-                .filter(|&other| other != index)
-                .take(4)
-                .collect();
+            related[index] = stable_related_pool(&group, index, &books);
         }
     }
 
@@ -4712,6 +5176,56 @@ fn load_export_corpus(conn: &Connection) -> Result<ExportCorpus> {
         publisher_formats,
         series_books,
     })
+}
+
+/// Deterministic 12-book pool for a work's "More from this press" tray.
+///
+/// A stable pool keeps consecutive exports byte-identical so `publish-r2` only
+/// uploads changed pages; `assets/js/related.js` shuffles the pool per visit.
+fn stable_related_pool(group: &[usize], index: usize, books: &[RenderBook]) -> Vec<usize> {
+    let mut pool = Vec::with_capacity(8);
+    if group.len() <= 1 {
+        return pool;
+    }
+    let mut seen = HashSet::new();
+    let mut seed = stable_hash(books[index].slug.as_bytes());
+    let attempts = group.len().saturating_mul(4).max(64);
+    for _ in 0..attempts {
+        seed = splitmix64(seed);
+        let candidate = group[(seed % group.len() as u64) as usize];
+        if candidate == index || !seen.insert(candidate) {
+            continue;
+        }
+        pool.push(candidate);
+        if pool.len() >= 8 {
+            break;
+        }
+    }
+    for &candidate in group {
+        if pool.len() >= 8 {
+            break;
+        }
+        if candidate != index && seen.insert(candidate) {
+            pool.push(candidate);
+        }
+    }
+    pool
+}
+
+fn stable_hash(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn splitmix64(mut value: u64) -> u64 {
+    value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
 }
 
 fn ascii_lower(value: &str) -> String {
@@ -5477,7 +5991,7 @@ fn order_by(sort: &str) -> &'static str {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct WorkRow {
     id: Vec<u8>,
     slug: String,
@@ -5493,6 +6007,7 @@ struct WorkRow {
     praise_json: String,
 }
 
+#[derive(Clone)]
 struct EditionRow {
     id: Vec<u8>,
     slug: String,
@@ -5513,6 +6028,7 @@ struct EditionRow {
     missing_fields: Value,
 }
 
+#[derive(Clone)]
 struct ContributorRow {
     id: Vec<u8>,
     name: String,
@@ -5521,6 +6037,7 @@ struct ContributorRow {
     position: i64,
 }
 
+#[derive(Clone)]
 struct SourceRow {
     provider: String,
     source_type: String,
@@ -5530,41 +6047,33 @@ struct SourceRow {
     imported_at: i64,
 }
 
-fn load_book(conn: &Connection, slug: &str) -> Result<Option<Value>> {
-    let Some(work) = conn
-        .query_row(
-            "SELECT id, slug, public_slug, title, subtitle, original_title, original_language_code,
-                    description_hash, storefront_url, subjects_json, editorial_praise_json, is_book
-             FROM works w
-             WHERE w.slug = ?1 OR w.public_slug = ?1
-                OR EXISTS (SELECT 1 FROM editions e WHERE e.work_id = w.id AND e.slug = ?1)
-             LIMIT 1",
-            params![slug],
-            |row| {
-                Ok(WorkRow {
-                    id: row.get(0)?,
-                    slug: row.get(1)?,
-                    public_slug: row.get(2)?,
-                    is_book: row.get::<_, i64>(11)? != 0,
-                    title: row.get(3)?,
-                    subtitle: row.get(4)?,
-                    original_title: row.get(5)?,
-                    original_language_code: row.get(6)?,
-                    description_hash: row.get(7)?,
-                    storefront_url: row.get(8)?,
-                    subjects_json: row.get(9)?,
-                    praise_json: row.get(10)?,
-                })
-            },
-        )
-        .optional()?
-    else {
-        return Ok(None);
-    };
+struct BookInputs {
+    work: WorkRow,
+    editions: Vec<EditionRow>,
+    description: Option<String>,
+    series_slug: Option<String>,
+    series_titles: Vec<String>,
+    contributors: Vec<ContributorRow>,
+    cover: Option<hiraeth_store::covers::SelectedCoverRow>,
+}
 
-    let mut editions = load_editions(conn, &work.id)?;
+fn load_book(conn: &Connection, slug: &str) -> Result<Option<Value>> {
+    let slugs = [slug.to_string()];
+    Ok(load_books_bulk(conn, &slugs)?.pop())
+}
+
+fn build_inputs_value(inputs: BookInputs) -> Option<Value> {
+    let BookInputs {
+        work,
+        mut editions,
+        description,
+        series_slug,
+        series_titles,
+        contributors,
+        cover,
+    } = inputs;
     if editions.is_empty() {
-        return Ok(None);
+        return None;
     }
     editions.sort_by(|a, b| {
         (
@@ -5578,195 +6087,401 @@ fn load_book(conn: &Connection, slug: &str) -> Result<Option<Value>> {
                 b.slug.clone(),
             ))
     });
-
-    let primary = &editions[0];
-    let latest = editions.iter().filter_map(|e| e.published_on).max();
-    let mut identifiers: Vec<String> = editions
-        .iter()
-        .flat_map(|e| e.identifiers.iter().cloned())
-        .collect();
-    identifiers.sort();
-    identifiers.dedup();
-    let isbn = editions
-        .iter()
-        .flat_map(|edition| edition.identifiers.iter().cloned())
-        .next();
-    let derived_slug = work_slug_from_edition(&primary.slug);
-    let book_slug = if !work.public_slug.trim().is_empty() {
-        work.public_slug.clone()
-    } else if derived_slug.is_empty() {
-        work.slug.clone()
-    } else {
-        derived_slug
-    };
-    let description = load_description(conn, work.description_hash.as_deref())?;
-    let subjects = parse_array(&work.subjects_json);
-    let praise = parse_array(&work.praise_json);
-    let series = load_series(conn, &work.id)?;
-    let (series_slug, series_titles) = series;
-
-    let mut sources = Vec::new();
-    for edition in &editions {
-        if let Some(source) = &edition.source {
-            sources.push(source_json(source));
-        }
-    }
-    let work_contributors = load_work_contributors(conn, &work.id)?;
-    let author = if work_contributors.is_empty() {
-        None
-    } else {
-        let mut names = Vec::new();
-        for contributor in &work_contributors {
-            if !names.contains(&contributor.name) {
-                names.push(contributor.name.clone());
-            }
-        }
-        Some(names.join(", "))
-    };
-    let authors = work_contributors
-        .iter()
-        .filter(|c| c.role == "author")
-        .map(contributor_json)
-        .collect::<Vec<_>>();
-    let translators = work_contributors
-        .iter()
-        .filter(|c| c.role == "translator")
-        .map(contributor_json)
-        .collect::<Vec<_>>();
-    let mut by_role = serde_json::Map::new();
-    for contributor in &work_contributors {
-        by_role
-            .entry(contributor.role.clone())
-            .or_insert_with(|| Value::Array(Vec::new()))
-            .as_array_mut()
-            .expect("array")
-            .push(contributor_json(contributor));
-    }
-    let contributor_names = {
-        let mut names = Vec::new();
-        for contributor in &work_contributors {
-            if !names.contains(&contributor.name) {
-                names.push(contributor.name.clone());
-            }
-        }
-        names
-    };
-
-    let mut formats = Vec::with_capacity(editions.len());
-    for edition in &editions {
-        formats.push(format_json(edition));
-    }
-    let primary_source = primary.source.as_ref().map(source_json);
-    let review_links = editions
-        .iter()
-        .map(|e| e.review_links.clone())
-        .find(|value| value.as_array().is_some_and(|a| !a.is_empty()))
-        .unwrap_or_else(|| json!([]));
-    let mut missing = serde_json::Map::new();
-    for edition in &editions {
-        if let Some(map) = edition.missing_fields.as_object() {
-            for (key, value) in map {
-                missing.insert(key.clone(), value.clone());
-            }
-        }
-    }
-
-    let published_on = latest.and_then(format_epoch_days);
-    let year = published_on
-        .as_deref()
-        .and_then(|value| value.get(..4))
-        .and_then(|value| value.parse::<i64>().ok());
-    let id = Uuid::from_slice(&work.id)
-        .map(|value| value.to_string())
-        .unwrap_or_default();
-    let cover = hiraeth_store::covers::selected_cover_for_work(conn, &work.id)?
-        .map(selected_cover_json)
-        .unwrap_or(Value::Null);
-    let book_title = if primary.title.trim().is_empty() {
-        work.title.clone()
-    } else {
-        primary.title.clone()
-    };
-    let book_subtitle = primary.subtitle.clone().or_else(|| work.subtitle.clone());
-
-    Ok(Some(json!({
-        "id": id,
-        "slug": book_slug,
-        "title": book_title,
-        "subtitle": book_subtitle,
-        "publisher": primary.publisher,
-        "publisher_slug": primary.publisher_slug,
-        "author": author,
-        "description": description,
-        "original_title": work.original_title,
-        "original_language_code": work.original_language_code,
-        "published_on": published_on,
-        "year": year,
-        "isbn": isbn,
-        "storefront_url": work.storefront_url,
-        "subjects": subjects,
-        "praise": praise,
-        "review_links": review_links,
-        "missing_fields": Value::Object(missing),
-        "series_titles": series_titles,
-        "series_slug": series_slug,
-        "identifiers": identifiers,
-        "formats": formats,
-        "authors": authors,
-        "translators": translators,
-        "contributors_by_role": Value::Object(by_role),
-        "contributor_names": contributor_names,
-        "cover": cover,
-        "source": primary_source,
-        "sources": sources,
-    })))
+    Some(build_book_value(
+        &work,
+        &editions,
+        &contributors,
+        series_slug,
+        series_titles,
+        description,
+        cover.map(selected_cover_json),
+    ))
 }
 
-fn load_editions(conn: &Connection, work_id: &[u8]) -> Result<Vec<EditionRow>> {
-    let mut statement = conn.prepare_cached(
-        "SELECT e.id, e.slug, e.title, e.subtitle, e.format, e.language_code, e.published_on,
-                e.page_count, e.height_mm, e.width_mm, e.depth_mm,
-                p.name, p.slug, e.review_links_json, e.missing_fields_json
-         FROM editions e
-         JOIN publishers p ON p.id = e.publisher_id
-         WHERE e.work_id = ?1",
-    )?;
-    let mapped = statement.query_map(params![work_id], |row| {
-        Ok(EditionRow {
-            id: row.get(0)?,
-            slug: row.get(1)?,
-            title: row.get(2)?,
-            subtitle: row.get(3)?,
-            format: row.get(4)?,
-            language_code: row.get(5)?,
-            published_on: row.get(6)?,
-            page_count: row.get(7)?,
-            height_mm: row.get(8)?,
-            width_mm: row.get(9)?,
-            depth_mm: row.get(10)?,
-            publisher: row.get(11)?,
-            publisher_slug: row.get(12)?,
-            identifiers: Vec::new(),
-            source: None,
-            review_links: serde_json::from_str(&row.get::<_, String>(13)?)
-                .unwrap_or_else(|_| json!([])),
-            missing_fields: serde_json::from_str(&row.get::<_, String>(14)?)
-                .unwrap_or_else(|_| json!({})),
-        })
-    })?;
-    let mut editions = mapped.collect::<rusqlite::Result<Vec<_>>>()?;
-    for edition in &mut editions {
-        edition.identifiers = load_identifiers(conn, &edition.id)?;
-        edition.source = load_source(conn, &edition.id)?;
+fn placeholders(count: usize) -> String {
+    std::iter::repeat_n("?", count)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn resolve_work_ids(conn: &Connection, slugs: &[String]) -> Result<HashMap<String, Vec<u8>>> {
+    let mut by_public = HashMap::new();
+    let mut by_slug = HashMap::new();
+    let mut by_edition = HashMap::new();
+    for chunk in slugs.chunks(400) {
+        let marks = placeholders(chunk.len());
+        let mut statement = conn.prepare(&format!(
+            "SELECT public_slug, id FROM works WHERE public_slug IN ({marks})"
+        ))?;
+        let mapped = statement.query_map(params_from_iter(chunk.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        for row in mapped {
+            let (slug, id) = row?;
+            by_public.insert(slug, id);
+        }
+
+        let mut statement = conn.prepare(&format!(
+            "SELECT slug, id FROM works WHERE slug IN ({marks})"
+        ))?;
+        let mapped = statement.query_map(params_from_iter(chunk.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        for row in mapped {
+            let (slug, id) = row?;
+            by_slug.insert(slug, id);
+        }
+
+        let mut statement = conn.prepare(&format!(
+            "SELECT slug, work_id FROM editions WHERE slug IN ({marks})"
+        ))?;
+        let mapped = statement.query_map(params_from_iter(chunk.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        for row in mapped {
+            let (slug, id) = row?;
+            by_edition.insert(slug, id);
+        }
+    }
+
+    let mut resolved = HashMap::with_capacity(slugs.len());
+    for slug in slugs {
+        if let Some(id) = by_public.get(slug) {
+            resolved.insert(slug.clone(), id.clone());
+        } else if let Some(id) = by_slug.get(slug) {
+            resolved.insert(slug.clone(), id.clone());
+        } else if let Some(id) = by_edition.get(slug) {
+            resolved.insert(slug.clone(), id.clone());
+        }
+    }
+    Ok(resolved)
+}
+
+fn load_works_bulk(conn: &Connection, ids: &[Vec<u8>]) -> Result<HashMap<Vec<u8>, WorkRow>> {
+    let mut works = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(400) {
+        let marks = placeholders(chunk.len());
+        let mut statement = conn.prepare(&format!(
+            "SELECT id, slug, public_slug, title, subtitle, original_title, original_language_code,
+                    description_hash, storefront_url, subjects_json, editorial_praise_json, is_book
+             FROM works WHERE id IN ({marks})"
+        ))?;
+        let mapped = statement.query_map(params_from_iter(chunk.iter()), |row| {
+            Ok(WorkRow {
+                id: row.get(0)?,
+                slug: row.get(1)?,
+                public_slug: row.get(2)?,
+                is_book: row.get::<_, i64>(11)? != 0,
+                title: row.get(3)?,
+                subtitle: row.get(4)?,
+                original_title: row.get(5)?,
+                original_language_code: row.get(6)?,
+                description_hash: row.get(7)?,
+                storefront_url: row.get(8)?,
+                subjects_json: row.get(9)?,
+                praise_json: row.get(10)?,
+            })
+        })?;
+        for row in mapped {
+            let work = row?;
+            works.insert(work.id.clone(), work);
+        }
+    }
+    Ok(works)
+}
+
+fn load_editions_bulk(
+    conn: &Connection,
+    work_ids: &[Vec<u8>],
+) -> Result<HashMap<Vec<u8>, Vec<EditionRow>>> {
+    let mut editions: HashMap<Vec<u8>, Vec<EditionRow>> = HashMap::new();
+    for chunk in work_ids.chunks(400) {
+        let marks = placeholders(chunk.len());
+        let mut statement = conn.prepare(&format!(
+            "SELECT e.work_id, e.id, e.slug, e.title, e.subtitle, e.format,
+                    e.language_code, e.published_on,
+                    e.page_count, e.height_mm, e.width_mm, e.depth_mm,
+                    p.name, p.slug, e.review_links_json, e.missing_fields_json
+             FROM editions e
+             JOIN publishers p ON p.id = e.publisher_id
+             WHERE e.work_id IN ({marks})"
+        ))?;
+        let mapped = statement.query_map(params_from_iter(chunk.iter()), |row| {
+            let work_id: Vec<u8> = row.get(0)?;
+            let edition = EditionRow {
+                id: row.get(1)?,
+                slug: row.get(2)?,
+                title: row.get(3)?,
+                subtitle: row.get(4)?,
+                format: row.get(5)?,
+                language_code: row.get(6)?,
+                published_on: row.get(7)?,
+                page_count: row.get(8)?,
+                height_mm: row.get(9)?,
+                width_mm: row.get(10)?,
+                depth_mm: row.get(11)?,
+                publisher: row.get(12)?,
+                publisher_slug: row.get(13)?,
+                identifiers: Vec::new(),
+                source: None,
+                review_links: serde_json::from_str(&row.get::<_, String>(14)?)
+                    .unwrap_or_else(|_| json!([])),
+                missing_fields: serde_json::from_str(&row.get::<_, String>(15)?)
+                    .unwrap_or_else(|_| json!({})),
+            };
+            Ok((work_id, edition))
+        })?;
+        for row in mapped {
+            let (work_id, edition) = row?;
+            editions.entry(work_id).or_default().push(edition);
+        }
+    }
+
+    let edition_ids = editions
+        .values()
+        .flatten()
+        .map(|edition| edition.id.clone())
+        .collect::<Vec<_>>();
+    let mut identifiers = load_identifiers_bulk(conn, &edition_ids)?;
+    let mut sources = load_sources_bulk(conn, &edition_ids)?;
+    for edition in editions.values_mut().flatten() {
+        edition.identifiers = identifiers.remove(&edition.id).unwrap_or_default();
+        edition.source = sources.remove(&edition.id);
     }
     Ok(editions)
 }
 
+fn load_identifiers_bulk(
+    conn: &Connection,
+    edition_ids: &[Vec<u8>],
+) -> Result<HashMap<Vec<u8>, Vec<String>>> {
+    let mut identifiers: HashMap<Vec<u8>, Vec<String>> = HashMap::new();
+    for chunk in edition_ids.chunks(400) {
+        let marks = placeholders(chunk.len());
+        let mut statement = conn.prepare(&format!(
+            "SELECT edition_id, value FROM identifiers
+             WHERE identifier_type = 'isbn_13' AND edition_id IN ({marks})
+             ORDER BY edition_id, value"
+        ))?;
+        let mapped = statement.query_map(params_from_iter(chunk.iter()), |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in mapped {
+            let (edition_id, value) = row?;
+            identifiers.entry(edition_id).or_default().push(value);
+        }
+    }
+    Ok(identifiers)
+}
+
+fn load_sources_bulk(
+    conn: &Connection,
+    edition_ids: &[Vec<u8>],
+) -> Result<HashMap<Vec<u8>, SourceRow>> {
+    let mut sources = HashMap::new();
+    for chunk in edition_ids.chunks(400) {
+        let marks = placeholders(chunk.len());
+        let mut statement = conn.prepare(&format!(
+            "SELECT edition_id, provider, source_type, source_uri, source_identity,
+                    license_note, imported_at
+             FROM source_records
+             WHERE edition_id IN ({marks})
+             ORDER BY edition_id, imported_at"
+        ))?;
+        let mapped = statement.query_map(params_from_iter(chunk.iter()), |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                SourceRow {
+                    provider: row.get(1)?,
+                    source_type: row.get(2)?,
+                    source_uri: row.get(3)?,
+                    source_identity: row.get(4)?,
+                    license_note: row.get(5)?,
+                    imported_at: row.get(6)?,
+                },
+            ))
+        })?;
+        for row in mapped {
+            let (edition_id, source) = row?;
+            sources.entry(edition_id).or_insert(source);
+        }
+    }
+    Ok(sources)
+}
+
+type SeriesEntry = (Option<String>, Vec<String>);
+
+fn load_series_bulk(
+    conn: &Connection,
+    work_ids: &[Vec<u8>],
+) -> Result<HashMap<Vec<u8>, SeriesEntry>> {
+    let mut series: HashMap<Vec<u8>, SeriesEntry> = HashMap::new();
+    for chunk in work_ids.chunks(400) {
+        let marks = placeholders(chunk.len());
+        let mut statement = conn.prepare(&format!(
+            "SELECT sm.work_id, s.slug, s.title
+             FROM series_memberships sm
+             JOIN series s ON s.id = sm.series_id
+             WHERE sm.work_id IN ({marks})
+             ORDER BY sm.work_id, lower(s.title), s.slug"
+        ))?;
+        let mapped = statement.query_map(params_from_iter(chunk.iter()), |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in mapped {
+            let (work_id, slug, title) = row?;
+            let entry = series.entry(work_id).or_insert((None, Vec::new()));
+            if entry.0.is_none() {
+                entry.0 = Some(slug);
+            }
+            entry.1.push(title);
+        }
+    }
+    Ok(series)
+}
+
+fn load_contributors_bulk(
+    conn: &Connection,
+    work_ids: &[Vec<u8>],
+) -> Result<HashMap<Vec<u8>, Vec<ContributorRow>>> {
+    let mut grouped: HashMap<Vec<u8>, Vec<ContributorRow>> = HashMap::new();
+    for chunk in work_ids.chunks(400) {
+        let marks = placeholders(chunk.len());
+        let mut statement = conn.prepare(&format!(
+            "SELECT ct.work_id, c.id, c.display_name, c.slug, ct.role, ct.position
+             FROM contributions ct
+             JOIN contributors c ON c.id = ct.contributor_id
+             WHERE ct.work_id IN ({marks})
+             ORDER BY ct.work_id, ct.position, ct.role, c.id"
+        ))?;
+        let mapped = statement.query_map(params_from_iter(chunk.iter()), |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                ContributorRow {
+                    id: row.get(1)?,
+                    name: row.get(2)?,
+                    slug: row.get(3)?,
+                    role: row.get(4)?,
+                    position: row.get(5)?,
+                },
+            ))
+        })?;
+        for row in mapped {
+            let (work_id, contributor) = row?;
+            grouped.entry(work_id).or_default().push(contributor);
+        }
+    }
+    Ok(grouped
+        .into_iter()
+        .map(|(work_id, contributors)| (work_id, dedupe_work_contributors(contributors)))
+        .collect())
+}
+
+fn load_texts_bulk(conn: &Connection, hashes: &[Vec<u8>]) -> Result<HashMap<Vec<u8>, String>> {
+    let mut texts = HashMap::with_capacity(hashes.len());
+    for chunk in hashes.chunks(400) {
+        let marks = placeholders(chunk.len());
+        let mut statement = conn.prepare(&format!(
+            "SELECT hash, body_zstd FROM texts WHERE hash IN ({marks})"
+        ))?;
+        let mapped = statement.query_map(params_from_iter(chunk.iter()), |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        for row in mapped {
+            let (hash, compressed) = row?;
+            let bytes = zstd::decode_all(compressed.as_slice())?;
+            texts.insert(hash, String::from_utf8_lossy(&bytes).into_owned());
+        }
+    }
+    Ok(texts)
+}
+
+fn load_books_bulk(conn: &Connection, slugs: &[String]) -> Result<Vec<Value>> {
+    let mut books = Vec::with_capacity(slugs.len());
+    for_each_book(conn, slugs, |value| {
+        books.push(value);
+        Ok(())
+    })?;
+    Ok(books)
+}
+
+/// Streams one built book at a time so a 1,000+ edition publisher response
+/// never holds every JSON object in memory simultaneously.
+fn for_each_book<F>(conn: &Connection, slugs: &[String], mut visit: F) -> Result<()>
+where
+    F: FnMut(Value) -> Result<()>,
+{
+    if slugs.is_empty() {
+        return Ok(());
+    }
+    let resolved = resolve_work_ids(conn, slugs)?;
+    if resolved.is_empty() {
+        return Ok(());
+    }
+    let work_ids = resolved.values().cloned().collect::<Vec<_>>();
+    let mut works = load_works_bulk(conn, &work_ids)?;
+    let mut editions = load_editions_bulk(conn, &work_ids)?;
+    let mut series = load_series_bulk(conn, &work_ids)?;
+    let mut contributors = load_contributors_bulk(conn, &work_ids)?;
+    let hashes = works
+        .values()
+        .filter_map(|work| work.description_hash.clone())
+        .collect::<Vec<_>>();
+    let texts = load_texts_bulk(conn, &hashes)?;
+    let mut covers = hiraeth_store::covers::selected_covers_for_works(conn, &work_ids)?;
+
+    for slug in slugs {
+        let Some(work_id) = resolved.get(slug) else {
+            continue;
+        };
+        let Some(work) = works.remove(work_id) else {
+            continue;
+        };
+        let Some(book_editions) = editions.remove(work_id) else {
+            continue;
+        };
+        let (series_slug, series_titles) = series.remove(work_id).unwrap_or((None, Vec::new()));
+        let work_contributors = contributors.remove(work_id).unwrap_or_default();
+        let description = work
+            .description_hash
+            .as_ref()
+            .and_then(|hash| texts.get(hash).cloned());
+        let value = build_inputs_value(BookInputs {
+            work,
+            editions: book_editions,
+            description,
+            series_slug,
+            series_titles,
+            contributors: work_contributors,
+            cover: covers.remove(work_id),
+        });
+        if let Some(value) = value {
+            visit(value)?;
+        }
+    }
+    Ok(())
+}
+
 fn selected_cover_json(selected: hiraeth_store::covers::SelectedCoverRow) -> Value {
+    let public_url = selected.public_url();
+    let variants = selected.responsive_variants();
+    let thumbnail_url = selected
+        .thumbnail_url()
+        .or_else(|| {
+            variants
+                .iter()
+                .find(|variant| variant.width == 200 && variant.format == "jpg")
+                .map(|variant| variant.url.clone())
+        })
+        .or_else(|| public_url.clone());
     json!({
-        "public_url": selected.public_url(),
-        "thumbnail_url": selected.thumbnail_url(),
-        "responsive_variants": selected.responsive_variants(),
+        "public_url": public_url,
+        "thumbnail_url": thumbnail_url,
+        "responsive_variants": variants,
     })
 }
 

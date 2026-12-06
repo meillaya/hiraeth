@@ -61,6 +61,10 @@ rust/target/release/hiraeth audit export --out tmp/audit.json --db tmp/hiraeth.d
 
 python3 scripts/qa/rust/check_parity.py
 python3 scripts/qa/rust/check_api.py
+python3 scripts/qa/rust/check_covers.py --db tmp/prod-migrated.db
+python3 scripts/qa/rust/bench_http.py --db tmp/prod-migrated.db --site artifacts/qa/rust/export-prod-live --mode static --output artifacts/perf/after-static.json
+python3 scripts/qa/rust/check_perf.py --static artifacts/perf/after-static.json --dynamic artifacts/perf/after-dynamic.json
+node scripts/qa/rust/browser_qa.js --base-url http://127.0.0.1:4000
 ```
 
 ## CONVENTIONS
@@ -74,8 +78,13 @@ python3 scripts/qa/rust/check_api.py
   format suffix stripped). `works.is_book` controls the static route set
   (7,546); the API/list contract still exposes all 7,565 works.
 - Covers are read through `hiraeth-store::covers`/`hiraeth-covers::policy`:
-  newest displayable print cover, newest non-print fallback; takedown, hidden,
-  uncached, hotlinked, and rights-disallowed assets never render.
+  newest displayable trade cover (paperback, hardcover, or ebook; print wins
+  only on the same date), newest audiobook/unmodelled fallback. Takedown,
+  hidden, uncached, hotlinked, and rights-disallowed assets never render.
+- Public pages default to static-first delivery (`HIRAETH_STATIC_FIRST=true`);
+  the bounded dynamic renderer remains the fallback. DB reads use a small
+  read-only connection pool and bulk book loading, never per-book queries for a
+  list or publisher page.
 - Sourced prose goes through `hiraeth-render::text::plain`; never emit raw
   publisher HTML, shortcodes, or placeholder contributor names.
 - `/api/v1` is the only public HTTP contract. Keep `openapi.json` byte-identical

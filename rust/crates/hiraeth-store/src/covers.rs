@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use hiraeth_covers::cache::validate_name;
 use hiraeth_covers::policy::{CoverCandidate, CoverFormat, TakedownState, select_cover};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::Date;
@@ -309,6 +309,52 @@ pub fn selected_covers_for_all_works(
     for (work_id, mut rows) in grouped {
         if let Some(index) = select_row(&work_id, &rows) {
             selected.insert(work_id, rows.remove(index).into_selected());
+        }
+    }
+    Ok(selected)
+}
+
+/// Policy-selected covers for a bounded set of works.
+///
+/// List and detail pages only need covers for the works they render. Querying
+/// the whole `cover_assets` table for every page (as
+/// [`selected_covers_for_all_works`] does for export) wastes I/O and memory.
+pub fn selected_covers_for_works(
+    conn: &Connection,
+    work_ids: &[Vec<u8>],
+) -> Result<HashMap<Vec<u8>, SelectedCoverRow>> {
+    let mut selected = HashMap::with_capacity(work_ids.len());
+    if work_ids.is_empty() {
+        return Ok(selected);
+    }
+    for chunk in work_ids.chunks(400) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "{COVER_SELECT} WHERE e.work_id IN ({placeholders}) ORDER BY e.work_id, e.id, a.id"
+        );
+        let mut statement = conn.prepare(&sql).context("prepare work cover subset")?;
+        let mapped = statement.query_map(params_from_iter(chunk.iter()), |row| {
+            let (work_id, edition_slug, format, published_on, asset) = row_from_sql(row)?;
+            Ok(CoverRow {
+                work_id,
+                edition_id: asset.edition_id.clone(),
+                edition_slug,
+                format,
+                published_on,
+                asset,
+            })
+        })?;
+        let mut grouped: HashMap<Vec<u8>, Vec<CoverRow>> = HashMap::new();
+        for row in mapped {
+            let row = row?;
+            grouped.entry(row.work_id.clone()).or_default().push(row);
+        }
+        for (work_id, mut rows) in grouped {
+            if let Some(index) = select_row(&work_id, &rows) {
+                selected.insert(work_id, rows.remove(index).into_selected());
+            }
         }
     }
     Ok(selected)
@@ -619,7 +665,22 @@ pub fn local_public_url(asset: &CoverAssetRow) -> Option<String> {
 }
 
 fn localize_cover_url(url: &str) -> Option<String> {
-    local_cover_name(url).map(|name| format!("/covers/cache/{name}"))
+    if let Some(name) = local_cover_name(url) {
+        return Some(format!("/covers/cache/{name}"));
+    }
+    // Some imported rows store a filesystem path (`priv/static/covers/cache/…`)
+    // instead of the public URL. Derive the validated public name from the
+    // `covers/cache/` component; remote URLs still fail closed.
+    if url.contains("://") {
+        return None;
+    }
+    let normalized = url.replace('\\', "/");
+    let marker = "covers/cache/";
+    let index = normalized.find(marker)?;
+    let tail = &normalized[index + marker.len()..];
+    let name = tail.split('/').next()?;
+    validate_name(name).ok()?;
+    Some(format!("/covers/cache/{name}"))
 }
 
 fn local_cover_name(url: &str) -> Option<&str> {
@@ -635,10 +696,38 @@ fn parse_variants(json: &str) -> Vec<CoverVariantRow> {
     let Ok(values) = serde_json::from_str::<Vec<Value>>(json) else {
         return Vec::new();
     };
-    values
-        .into_iter()
-        .filter_map(|value| serde_json::from_value(value).ok())
-        .collect()
+    values.into_iter().filter_map(normalize_variant).collect()
+}
+
+/// Accepts both the current `{"url": "/covers/cache/…"}` shape and the legacy
+/// importer shape `{"path": "priv/static/covers/cache/…"}`. Legacy rows would
+/// otherwise deserialize to `None` and silently remove every responsive
+/// variant, forcing pages to load full-size originals.
+fn normalize_variant(value: Value) -> Option<CoverVariantRow> {
+    let width = value.get("width")?.as_u64()?;
+    let width = u32::try_from(width).ok()?;
+    let format = value.get("format")?.as_str()?.to_ascii_lowercase();
+    let format = match format.as_str() {
+        "webp" => "webp".to_string(),
+        "jpg" | "jpeg" => "jpg".to_string(),
+        _ => return None,
+    };
+    let raw = value
+        .get("url")
+        .or_else(|| value.get("path"))?
+        .as_str()?
+        .to_string();
+    let url = localize_cover_url(&raw)?;
+    Some(CoverVariantRow {
+        url,
+        format,
+        width,
+        sha256: value
+            .get("sha256")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        bytes: value.get("bytes").and_then(Value::as_u64),
+    })
 }
 
 fn date_from_epoch_days(days: i64) -> Option<Date> {
@@ -742,7 +831,7 @@ mod tests {
     }
 
     #[test]
-    fn selects_newest_print_and_reissue_and_falls_back() {
+    fn selects_newest_trade_cover_and_falls_back() {
         let store = setup();
         edition(
             &store,
@@ -810,11 +899,11 @@ mod tests {
         let selected = selected_cover_for_work(&store.conn, &WORK_A)
             .expect("query")
             .expect("cover");
-        assert_eq!(selected.edition_id, vec![12; 16]);
-        assert_eq!(selected.cover.id, vec![22; 16]);
+        assert_eq!(selected.edition_id, vec![14; 16]);
+        assert_eq!(selected.cover.id, vec![24; 16]);
         assert_eq!(
             selected.public_url().as_deref(),
-            Some("/covers/cache/a-hardcover.jpg")
+            Some("/covers/cache/a-ebook.jpg")
         );
         assert_eq!(selected.responsive_variants().len(), 6);
 
@@ -822,6 +911,43 @@ mod tests {
             .expect("query")
             .expect("fallback cover");
         assert_eq!(fallback.edition_id, vec![13; 16]);
+    }
+
+    #[test]
+    fn legacy_variant_paths_are_localized_and_remote_variants_are_dropped() {
+        let source = "a".repeat(64);
+        let content = "b".repeat(64);
+        let json = format!(
+            r#"[{{"path":"priv/static/covers/cache/{source}-200w-{content}.jpg","format":"jpg","width":200,"sha256":"{content}","bytes":10}},{{"url":"https://cdn.example.test/{source}-400w.jpg","format":"jpg","width":400}}]"#
+        );
+        let variants = parse_variants(&json);
+        assert_eq!(variants.len(), 1);
+        assert_eq!(
+            variants[0].url,
+            format!("/covers/cache/{source}-200w-{content}.jpg")
+        );
+        assert!(variants[0].is_local());
+    }
+
+    #[test]
+    fn filesystem_thumbnail_paths_are_localized() {
+        let name = format!("{}-thumb.jpg", "c".repeat(64));
+        let asset = CoverAssetRow {
+            id: vec![1; 16],
+            edition_id: vec![2; 16],
+            source_url: Some("https://covers.example.test/x.jpg".to_string()),
+            public_url: None,
+            thumbnail_url: Some(format!("priv/static/covers/cache/{name}")),
+            rights_basis: Some("local_cache_permitted".to_string()),
+            cache_policy: Some("cache_allowed".to_string()),
+            takedown_state: "visible".to_string(),
+            cached_path: None,
+            variants: Vec::new(),
+        };
+        assert_eq!(
+            asset.display_thumbnail_url(),
+            Some(format!("/covers/cache/{name}"))
+        );
     }
 
     #[test]

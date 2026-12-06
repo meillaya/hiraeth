@@ -426,3 +426,84 @@ stopped for time. The app origin serves the same tree static-first and
 dynamically refreshes it every 900 s with an atomic directory swap; finishing
 R2/CDN delivery is a throughput and Cloudflare-publication step, not an origin
 dependency.
+
+## Performance and cover remediation (2026-12-06)
+
+Measured on the production-shaped snapshot (`tmp/prod-migrated.db`, 7,607 works
+/ 9,474 editions) with the release binary, a fresh server process per endpoint,
+and `scripts/qa/rust/bench_http.py`. Static mode uses `HIRAETH_STATIC_FIRST=true`
+and the export at `artifacts/perf/export-after2`; dynamic mode uses
+`HIRAETH_STATIC_FIRST=false`. All latency numbers are HTTP wall time from a
+Python `http.client` loop; peak RSS is polled from `/proc/<pid>/status`.
+
+### Baseline
+
+| Endpoint | Baseline | Artifact |
+|---|---:|---|
+| Static home p50 / p95 | 0.427 / 0.525 ms | `artifacts/perf/before-static.json` |
+| Static publisher detail p50 / p95 | 0.502 / 0.601 ms | same |
+| Static `/catalog.json` p50 / p95 | 10.315 / 11.789 ms | same |
+| Dynamic `/publishers/new-directions` | 7,408.9 ms p50, 58,332 KiB peak | `artifacts/perf/before-dynamic.json` |
+| Dynamic `/api/v1/publishers/new-directions` (cold) | 7.01 s, 4,861,474 B, 101,772 KiB peak | ad-hoc fresh-process run |
+| Dynamic `/` | 558.8 ms p50 | `before-dynamic.json` |
+| Dynamic `/browse` | 311.1 ms p50 | same |
+| Book-page covers | old 2007 print cover for `new-directions-crossings` (`08e0cc…`) | `check_covers.py` before/after |
+
+The dynamic publisher page was O(all editions): it loaded 1,504 New Directions
+works and selected only 24. The API built a 4.86 MB JSON tree and cloned it into
+an unbounded cache. The static tree already returned 35,966 B, but only when the
+static file existed and `HIRAETH_STATIC_FIRST` was set.
+
+### After
+
+| Endpoint | After | Change |
+|---|---:|---|
+| Static home p50 / p95 | 0.216 / 0.264 ms | 2.0× lower p95 |
+| Static publisher detail p50 / p95 | 0.211 / 0.253 ms | 2.4× lower p95 |
+| Static `/catalog.json` p50 / p95 | 0.352 / 0.438 ms | 27× lower p95 |
+| Dynamic `/publishers/new-directions` | 26.4 ms p50 / 28.3 ms p95, 20,152 KiB peak | **262× faster p95**, 2.9× lower peak RSS |
+| Dynamic `/api/v1/publishers/new-directions` | 20.6 ms p50 / 22.1 ms p95 warm, 36,888 KiB peak; cold 0.203 s / 35,584 KiB | **34× faster cold** (0.203 s vs 7.01 s), 3.0× faster than the old warm-cached 62 ms; peak RSS 2.8× lower |
+| Dynamic `/` | 59.4 ms p50 / 68.9 ms p95 | 8.1× faster p95 |
+| Dynamic `/browse` | 30.5 ms p50 / 32.2 ms p95 | 9.7× faster p95 |
+| Dynamic `/search` | 23.5 ms p50 / 26.9 ms p95 | 5.5× faster p95 |
+| `/publishers` dynamic with covers | 42.0 ms p50 / 42.9 ms p95, 19 cover cards | new cover samples |
+
+Artifacts: `artifacts/perf/after-static.json`,
+`artifacts/perf/after-dynamic.json`, and the gate
+`python3 scripts/qa/rust/check_perf.py --static … --dynamic …` (all budgets
+pass). The cold publisher API run was measured separately with a fresh process:
+0.203 s, 35,584 KiB peak, 7,476,551 B body.
+
+### Cover policy and legacy data
+
+`python3 scripts/qa/rust/check_covers.py --db tmp/prod-migrated.db` reports
+7,543 works with a trade cover and **27 works** whose newest trade cover differs
+from the old "print always wins" rule. All 27 move to a different cached image:
+11 Dalkey, 3 New Directions, 13 Tilted Axis. `new-directions-crossings` moves
+from the 2007 paperback cover (`08e0cc…`, 136,657 B) to the reissue ebook cover
+(`40d057…`, 22,229 B original; 200 w JPEG 7,705 B).
+
+Legacy `variants_json` rows use `"path"` rather than `"url"`; the read path now
+localizes both. The production snapshot has 3,967 assets with variants; HTML
+pages emit srcsets for hero/record artwork and a right-sized JPEG for cards,
+thumbs, and related rows.
+
+### Export and browser checks
+
+- `hiraeth export-site --db tmp/prod-migrated.db --out artifacts/perf/export-final`:
+  7,624 pages, 109,016,615 B HTML, 7,652 manifest files, 1.5–1.9 s across runs. Two consecutive
+  exports produced a publish plan with 0 added / 0 changed / 0 deleted /
+  7,652 unchanged.
+- `scripts/qa/rust/browser_qa.js` against the dynamic production snapshot:
+  search rows 2, covered 1 (the second Crossings result is a Seagull cover whose
+  cache file is not present in this checkout), publisher cards 19/19 with
+  covers, related tray 6/6 reloads with distinct sets of four.
+- `cargo test --workspace --locked`: 309 passed, 0 failed, 1 ignored (live
+  Postgres). `cargo fmt --check` and `cargo clippy --workspace --all-targets --
+  -D warnings` pass.
+- HTML parity 12/12, API contract 17/17 (`--allow-contributor-order`, the
+  documented UUID-tied contributor order).
+- Public JS: 39,641 B raw / 10,104 B brotli across `chrome.js`, `hiraeth.js`, `related.js`, `search.js`, `shelf.js`, and `catalog.js` (budgets 40,000 B / 10,200 B).
+- The `opt-level = 3` A/B build was 13,583,424 B (over the 12 MB binary budget)
+  and showed no consistent p95 improvement, so the `"s"` profile was kept
+  (8,286,912 B).

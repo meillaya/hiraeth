@@ -482,6 +482,14 @@ pub fn book(book: Option<&Book>, related: &[Book]) -> String {
             )
         })
         .collect::<String>();
+    let related_pool = if related.len() > 4 {
+        format!(
+            r##"<script type="application/json" id="related-pool" data-related-pool>{}</script>"##,
+            related_pool_json(related)
+        )
+    } else {
+        String::new()
+    };
     let related_section = if related.is_empty() || book.publisher_slug.is_none() {
         String::new()
     } else {
@@ -491,11 +499,13 @@ pub fn book(book: Option<&Book>, related: &[Book]) -> String {
     <h2 id="related-title">More from {publisher}</h2>
     <a href="/publishers/{publisher_slug}" class="sb-link">All books →</a>
   </div>
-  <div class="sb-shelf__grid">{cards}</div>
+  <div id="related-grid" class="sb-shelf__grid">{cards}</div>
+  {related_pool}
 </section>"##,
             publisher = escape(book.publisher.as_deref().unwrap_or("this press")),
             publisher_slug = escape(book.publisher_slug.as_deref().unwrap_or("")),
-            cards = related.iter().map(shelf_item).collect::<String>(),
+            cards = related.iter().take(4).map(shelf_item).collect::<String>(),
+            related_pool = related_pool,
         )
     };
     let series_line = book.series_line().map(|series| {
@@ -660,6 +670,32 @@ pub fn book(book: Option<&Book>, related: &[Book]) -> String {
         cover_note = cover_note,
         related_section = related_section,
     )
+}
+
+/// A compact, script-safe JSON pool for the client-side related tray.
+///
+/// The server renders four cards for no-JS readers; the pool lets
+/// `assets/js/related.js` choose a different four per visit without an API
+/// request. `</` and `<!--` are escaped so a hostile title cannot terminate
+/// the `<script type="application/json">` block.
+fn related_pool_json(books: &[Book]) -> String {
+    let items = books
+        .iter()
+        .take(8)
+        .map(|book| {
+            serde_json::json!({
+                "slug": book.slug,
+                "title": book.title,
+                "author": book.author_line,
+                "year": book.year,
+                "cover": book.cover.as_ref().map(|cover| cover.src.clone()),
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::to_string(&items)
+        .unwrap_or_else(|_| "[]".to_string())
+        .replace("</", "<\\/")
+        .replace("<!--", "\\u003c!--")
 }
 
 pub fn publishers(publishers: &[PublisherSummary]) -> String {
@@ -1247,5 +1283,33 @@ mod tests {
         assert!(html.contains("A &amp; B"));
         assert!(html.contains("/publishers/press"));
         assert!(html.contains("book-save-shelf"));
+    }
+
+    #[test]
+    fn related_pool_is_script_safe_capped_and_rendered_four_wide() {
+        let mut related = Vec::new();
+        for index in 0..10 {
+            related.push(example_book(
+                &format!("r{index}"),
+                &format!("Title </script><script>alert({index})</script>"),
+            ));
+        }
+        let html = book(Some(&example_book("x", "X")), &related);
+        assert!(!html.contains("</script><script>"));
+        assert!(html.contains("<\\/script>"));
+        assert_eq!(html.matches("\"slug\":").count(), 8);
+        assert_eq!(html.matches("class=\"sb-book\"").count(), 4);
+    }
+
+    #[test]
+    fn related_pool_is_omitted_when_there_are_not_enough_candidates() {
+        let related = vec![
+            example_book("r1", "One"),
+            example_book("r2", "Two"),
+            example_book("r3", "Three"),
+        ];
+        let html = book(Some(&example_book("x", "X")), &related);
+        assert!(!html.contains("data-related-pool"));
+        assert_eq!(html.matches("class=\"sb-book\"").count(), 3);
     }
 }

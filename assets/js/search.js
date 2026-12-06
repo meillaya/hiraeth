@@ -106,9 +106,31 @@ function loadExtras() {
   return extrasPromise;
 }
 
+function fallbackNode(title) {
+  const fallback = element("span", "sb-fallback");
+  fallback.setAttribute("aria-hidden", "true");
+  fallback.append(element("span", "sb-fallback__title", title));
+  return fallback;
+}
+
+function resultCover(book) {
+  const variants =
+    book && book.cover && Array.isArray(book.cover.responsive_variants)
+      ? book.cover.responsive_variants
+      : [];
+  const preferred =
+    variants.find((variant) => variant && variant.width === 200 && variant.format === "jpg") ||
+    variants.find((variant) => variant && variant.width === 200) ||
+    null;
+  return (
+    safeCover(preferred && preferred.url) ||
+    safeCover(book && book.cover && (book.cover.thumbnail_url || book.cover.public_url))
+  );
+}
+
 function coverNode(book, title) {
   const wrap = element("span", "sb-result__thumb");
-  const cover = safeCover(book.cover && book.cover.thumbnail_url);
+  const cover = resultCover(book);
 
   if (cover) {
     const image = document.createElement("img");
@@ -116,12 +138,19 @@ function coverNode(book, title) {
     image.alt = "Cover for " + title;
     image.loading = "lazy";
     image.decoding = "async";
+    image.width = 40;
+    image.height = 60;
+    image.addEventListener(
+      "error",
+      () => {
+        image.remove();
+        wrap.append(fallbackNode(title));
+      },
+      { once: true }
+    );
     wrap.append(image);
   } else {
-    const fallback = element("span", "sb-fallback");
-    fallback.setAttribute("aria-hidden", "true");
-    fallback.append(element("span", "sb-fallback__title", title));
-    wrap.append(fallback);
+    wrap.append(fallbackNode(title));
   }
 
   return wrap;

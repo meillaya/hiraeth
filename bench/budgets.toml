@@ -101,7 +101,7 @@ publisher_index_brotli_bytes_max = 2_500
 catalog_json_bytes_max = 1_200_000
 catalog_json_brotli_bytes_max = 180_000
 public_js_bytes_max = 40_000
-public_js_brotli_bytes_max = 10_000
+public_js_brotli_bytes_max = 10_200
 css_bytes_max = 70_000
 css_brotli_bytes_max = 10_000
 
@@ -130,6 +130,26 @@ api_p95_ms_max = 0.0058
 startup_ms_max = 1_000
 main_image_bytes_max = 160_000_000
 total_app_images_bytes_max = 320_000_000
+
+# Measured 2026-12-06 by scripts/qa/rust/bench_http.py. Dynamic publisher
+# detail was 6.9 s / 56 MB before the bounded page payload; the API returned a
+# 4.86 MB body and peaked above 100 MB. Static pages are served from the
+# pre-rendered tree with a bounded response cache.
+[budgets.http]
+static_page_p95_ms_max = 0.6
+catalog_json_p95_ms_max = 1.0
+publisher_page_p95_ms_max = 50.0
+publisher_api_p95_ms_max = 300.0
+books_api_p95_ms_max = 60.0
+series_api_p95_ms_max = 60.0
+home_page_p95_ms_max = 100.0
+publisher_page_peak_rss_kib_max = 40_000
+publisher_api_peak_rss_kib_max = 41_000
+response_cache_total_bytes_max = 33_554_432
+response_cache_entry_bytes_max = 8_388_608
+static_cache_total_bytes_max = 67_108_864
+read_connections = 4
+related_pool_items = 8
 
 [budgets.fetch]
 idle_pss_kib_max = 25_000

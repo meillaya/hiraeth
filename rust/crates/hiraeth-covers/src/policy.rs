@@ -2,9 +2,10 @@
 //!
 //! Hiraeth shows exactly one cover per work. The rule is deliberately pure and
 //! works on projected editions so the browser, JSON API, and backfill jobs
-//! cannot disagree: print covers are canonical, the newest displayable print
-//! cover wins, and a work without a displayable print cover falls back to its
-//! newest displayable non-print cover.
+//! cannot disagree: the newest displayable trade cover wins, where trade means
+//! paperback, hardcover, or ebook. Print wins over ebook only when the
+//! publication dates tie. A work without a trade cover falls back to its newest
+//! displayable audiobook or unmodelled-format cover.
 //!
 //! "Displayable" fails closed. An asset must be visible, carry an HTTPS source
 //! URL, have a local cache entry, and expose a same-origin `/covers/cache/...`
@@ -48,6 +49,16 @@ impl CoverFormat {
     #[must_use]
     pub fn is_print(&self) -> bool {
         matches!(self, Self::Paperback | Self::Hardcover)
+    }
+
+    /// True for formats treated as a trade cover: print or ebook.
+    ///
+    /// Ebooks participate so a newer digital reissue with new artwork replaces
+    /// the older print cover. Audiobook and unmodelled formats remain fallback
+    /// only.
+    #[must_use]
+    pub fn is_trade(&self) -> bool {
+        self.is_print() || matches!(self, Self::Ebook)
     }
 
     /// Print formats sort above fallback formats.
@@ -275,13 +286,15 @@ pub fn select_cover<'a>(
         return None;
     }
 
-    // A print cover is canonical whenever one exists; otherwise the fallback
-    // group is the whole displayable set. Never mix the two groups.
+    // A trade cover (print or ebook) is canonical whenever one exists;
+    // otherwise the fallback group is the whole displayable set. Never mix the
+    // two groups. This is what makes a newer ebook reissue replace an older
+    // print cover instead of keeping the retired artwork.
     if displayable
         .iter()
-        .any(|candidate| candidate.format.is_print())
+        .any(|candidate| candidate.format.is_trade())
     {
-        displayable.retain(|candidate| candidate.format.is_print());
+        displayable.retain(|candidate| candidate.format.is_trade());
     }
 
     displayable.sort_by(|left, right| compare_candidates(left, right));
@@ -296,20 +309,20 @@ pub fn print_formats() -> [CoverFormat; 2] {
     [CoverFormat::Paperback, CoverFormat::Hardcover]
 }
 
-/// Formats used only when the work has no displayable print cover.
+/// Formats used only when the work has no displayable trade cover.
 #[must_use]
 pub fn fallback_formats() -> [CoverFormat; 2] {
-    [CoverFormat::Ebook, CoverFormat::Audiobook]
+    [CoverFormat::Audiobook, CoverFormat::Other(String::new())]
 }
 
 fn compare_candidates(left: &CoverCandidate, right: &CoverCandidate) -> Ordering {
-    // Descending group/date, ascending tie-breaks. `None` sorts before any
-    // `Some`, so descending puts a dated candidate first.
+    // Descending date, then print before ebook, ascending format/identity
+    // tie-breaks. `None` sorts before any `Some`, so descending puts a dated
+    // candidate first.
     right
-        .format
-        .print_rank()
-        .cmp(&left.format.print_rank())
-        .then_with(|| right.published_on.cmp(&left.published_on))
+        .published_on
+        .cmp(&left.published_on)
+        .then_with(|| right.format.print_rank().cmp(&left.format.print_rank()))
         .then_with(|| left.format.format_rank().cmp(&right.format.format_rank()))
         .then_with(|| left.edition_id.cmp(&right.edition_id))
         .then_with(|| left.source_url.cmp(&right.source_url))
@@ -372,7 +385,7 @@ mod tests {
         let candidates = [
             candidate("first-print", CoverFormat::Paperback, date!(2019 - 03 - 01)),
             candidate("reissue", CoverFormat::Hardcover, date!(2024 - 09 - 17)),
-            candidate("ebook", CoverFormat::Ebook, date!(2025 - 01 - 01)),
+            candidate("ebook", CoverFormat::Ebook, date!(2020 - 01 - 01)),
         ];
 
         let selected = select_cover("work-1", &candidates).expect("one displayable cover");
@@ -458,10 +471,32 @@ mod tests {
     }
 
     #[test]
-    fn print_wins_over_a_newer_non_print() {
+    fn newer_ebook_reissue_replaces_the_older_print() {
         let candidates = [
             candidate("print", CoverFormat::Paperback, date!(2010 - 01 - 01)),
             candidate("ebook", CoverFormat::Ebook, date!(2026 - 01 - 01)),
+        ];
+
+        let selected = select_cover("work-1", &candidates).expect("one displayable cover");
+        assert_eq!(selected.edition_id(), "ebook");
+    }
+
+    #[test]
+    fn print_wins_over_ebook_on_the_same_date() {
+        let candidates = [
+            candidate("ebook", CoverFormat::Ebook, date!(2026 - 01 - 01)),
+            candidate("print", CoverFormat::Paperback, date!(2026 - 01 - 01)),
+        ];
+
+        let selected = select_cover("work-1", &candidates).expect("one displayable cover");
+        assert_eq!(selected.edition_id(), "print");
+    }
+
+    #[test]
+    fn newer_audiobook_does_not_replace_an_older_trade_cover() {
+        let candidates = [
+            candidate("print", CoverFormat::Paperback, date!(2010 - 01 - 01)),
+            candidate("audiobook", CoverFormat::Audiobook, date!(2026 - 01 - 01)),
         ];
 
         let selected = select_cover("work-1", &candidates).expect("one displayable cover");
@@ -485,7 +520,7 @@ mod tests {
         assert_eq!(selected.edition_id(), "dated");
 
         let fallback = [
-            candidate("dated-ebook", CoverFormat::Ebook, date!(2018 - 01 - 01)),
+            candidate("audiobook", CoverFormat::Audiobook, date!(2018 - 01 - 01)),
             candidate(
                 "unknown",
                 CoverFormat::Other("zine".into()),
@@ -494,6 +529,17 @@ mod tests {
         ];
         let selected = select_cover("work-1", &fallback).expect("one fallback cover");
         assert_eq!(selected.edition_id(), "unknown");
+
+        let trade = [
+            candidate("dated-ebook", CoverFormat::Ebook, date!(2018 - 01 - 01)),
+            candidate(
+                "unknown",
+                CoverFormat::Other("zine".into()),
+                date!(2026 - 01 - 01),
+            ),
+        ];
+        let selected = select_cover("work-1", &trade).expect("one trade cover");
+        assert_eq!(selected.edition_id(), "dated-ebook");
     }
 
     #[test]

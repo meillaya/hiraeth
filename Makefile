@@ -9,7 +9,7 @@ SITE ?= artifacts/qa/rust/export-g6
 BASE_URL ?= https://hiraeth.up.railway.app
 RELEASE := rust/target/release
 
-.PHONY: help build release fmt clippy test gate import providers export serve worker covers migrate clean
+.PHONY: help build release fmt clippy test gate import providers export serve worker covers migrate clean perf qa browser-qa
 
 help:
 	@printf '%s\n' \
@@ -24,6 +24,9 @@ help:
 	  'make worker     # run the canonical worker loop' \
 	  'make covers     # backfill missing cover cache entries' \
 	  'make migrate    # Postgres -> SQLite cutover (requires DATABASE_URL)' \
+	  'make perf       # run the HTTP benchmark/check against $(DB)' \
+	  'make qa         # API/HTML parity and cover-policy checks' \
+	  'make browser-qa # search/publisher/related browser checks (Chromium)' \
 	  'make clean      # remove generated local artifacts'
 
 build:
@@ -66,6 +69,19 @@ covers:
 
 migrate:
 	$(RELEASE)/hiraeth-migrate --postgres-url "$${DATABASE_URL:?set DATABASE_URL}" --db $(DB)
+
+perf:
+	python3 scripts/qa/rust/bench_http.py --db $(DB) --site $(SITE) --mode static --output artifacts/perf/after-static.json
+	python3 scripts/qa/rust/bench_http.py --db $(DB) --site $(SITE) --mode dynamic --requests 10 --output artifacts/perf/after-dynamic.json
+	python3 scripts/qa/rust/check_perf.py --static artifacts/perf/after-static.json --dynamic artifacts/perf/after-dynamic.json
+
+qa:
+	python3 scripts/qa/rust/check_parity.py
+	python3 scripts/qa/rust/check_api.py --allow-contributor-order
+	python3 scripts/qa/rust/check_covers.py --db $(DB)
+
+browser-qa:
+	node scripts/qa/rust/browser_qa.js --base-url http://127.0.0.1:4000
 
 clean:
 	rm -rf tmp/*.db tmp/*.db-wal tmp/*.db-shm

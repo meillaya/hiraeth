@@ -21,6 +21,7 @@ pub fn clean_cover() -> Cover {
         jpg_srcset: Some("/covers/cache/example-400.jpg 400w".to_string()),
         webp_srcset: Some("/covers/cache/example-400.webp 400w".to_string()),
         sizes: "(max-width: 760px) 45vw, 320px".to_string(),
+        jpg_candidates: vec![(400, "/covers/cache/example-400.jpg".to_string())],
     }
 }
 
@@ -107,6 +108,7 @@ pub fn hostile_book() -> Book {
             jpg_srcset: Some(format!("/covers/cache/{hostile}.jpg 400w")),
             webp_srcset: Some(format!("/covers/cache/{hostile}.webp 400w")),
             sizes: "(max-width: 760px) 45vw, 320px".to_string(),
+            jpg_candidates: vec![(400, format!("/covers/cache/{hostile}.jpg"))],
         }),
     }
 }

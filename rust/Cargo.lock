@@ -578,6 +578,7 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "bytes",
  "flate2",
  "hiraeth-covers",
  "hiraeth-fetch",

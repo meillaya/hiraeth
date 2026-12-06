@@ -56,9 +56,13 @@ content-addressed and zstd-compressed; cold source JSON zstd-compressed;
 
 - 23 datasets / 9,415 records; 7,565 works, 7,546 public book routes.
 - Migrated Postgres DB 39,976,960 B; 7,565/7,565 API payloads exact.
-- Export 7,583 pages / 85,160,377 B in ~1.7 s; catalog.json 1,011,318 B.
-- HTML parity 12/12; API contract 17/17; 301 Rust tests pass.
-- Release binaries: `hiraeth` 8.1 MB, `hiraeth-fetchd` 3.7 MB,
+- Production-shaped export: 7,624 pages / 108,182,464 B in ~1.5 s; two
+  consecutive exports publish 0 changed files.
+- Static pages p95 0.24–0.29 ms; `/catalog.json` p95 0.44 ms. Dynamic New
+  Directions publisher page 28.3 ms p95 / 20 MB peak (was 7.4 s / 58 MB); the
+  publisher API streams its 1,504-edition body in 0.20 s cold / 22 ms warm (gzip).
+- HTML parity 12/12; API contract 17/17; 309 Rust tests pass, 1 ignored.
+- Release binaries: `hiraeth` 8.3 MB, `hiraeth-fetchd` 3.7 MB,
   `hiraeth-migrate` 3.0 MB.
 
 Full evidence and methods: `../bench/EVIDENCE.md` and `../bench/budgets.toml`.

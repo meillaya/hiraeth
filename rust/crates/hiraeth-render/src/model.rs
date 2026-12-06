@@ -56,6 +56,8 @@ pub struct Cover {
     pub jpg_srcset: Option<String>,
     pub webp_srcset: Option<String>,
     pub sizes: String,
+    /// JPEG candidates by width, used to choose a right-sized `src` per slot.
+    pub jpg_candidates: Vec<(u32, String)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -226,6 +228,7 @@ impl Cover {
             .unwrap_or_default();
         let jpg_srcset = srcset(&variants, "jpg");
         let webp_srcset = srcset(&variants, "webp");
+        let jpg_candidates = candidates(&variants, "jpg");
         let src = preferred_variant(&variants, 400, "jpg")
             .or_else(|| preferred_variant(&variants, 800, "jpg"))
             .unwrap_or(src);
@@ -235,18 +238,22 @@ impl Cover {
             jpg_srcset,
             webp_srcset,
             sizes: sizes_for(variant).to_string(),
+            jpg_candidates,
         })
     }
 
     fn for_variant(&self, variant: CoverVariant) -> Self {
         let mut cover = self.clone();
-        cover.sizes = match variant {
-            CoverVariant::Hero => "(max-width: 760px) 92vw, 560px",
-            CoverVariant::Record => "(max-width: 760px) 90vw, 420px",
-            CoverVariant::Thumb | CoverVariant::Result => "(max-width: 760px) 45vw, 160px",
-            CoverVariant::Card => "(max-width: 760px) 45vw, 320px",
+        let (sizes, target_width) = match variant {
+            CoverVariant::Hero => ("(max-width: 760px) 92vw, 560px", 800),
+            CoverVariant::Record => ("(max-width: 760px) 90vw, 420px", 800),
+            CoverVariant::Thumb | CoverVariant::Result => ("(max-width: 760px) 45vw, 160px", 200),
+            CoverVariant::Card => ("(max-width: 760px) 45vw, 320px", 400),
+        };
+        cover.sizes = sizes.to_string();
+        if let Some(url) = closest_candidate(&cover.jpg_candidates, target_width) {
+            cover.src = url;
         }
-        .to_string();
         cover
     }
 }
@@ -440,6 +447,30 @@ fn preferred_variant(variants: &[Value], width: i64, format: &str) -> Option<Str
     })
 }
 
+fn candidates(variants: &[Value], format: &str) -> Vec<(u32, String)> {
+    let mut candidates = variants
+        .iter()
+        .filter(|variant| variant.get("format").and_then(Value::as_str) == Some(format))
+        .filter_map(|variant| {
+            let url = local_cover(variant.get("url").and_then(Value::as_str))?;
+            let width = u32::try_from(variant.get("width").and_then(Value::as_i64)?).ok()?;
+            Some((width, url))
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by_key(|(width, _)| *width);
+    candidates.dedup_by_key(|(width, _)| *width);
+    candidates
+}
+
+fn closest_candidate(candidates: &[(u32, String)], target: u32) -> Option<String> {
+    candidates
+        .iter()
+        .find(|(width, _)| *width == target)
+        .or_else(|| candidates.iter().find(|(width, _)| *width >= target))
+        .or_else(|| candidates.last())
+        .map(|(_, url)| url.clone())
+}
+
 fn sizes_for(variant: &str) -> &'static str {
     match variant {
         "hero" => "(max-width: 760px) 92vw, 560px",
@@ -552,5 +583,35 @@ mod tests {
             "cover": {"public_url": "https://example.com/x.jpg"}
         }));
         assert!(book.cover.is_none());
+    }
+
+    #[test]
+    fn chooses_the_right_sized_variant_for_each_slot() {
+        let book = Book::from_value(&json!({
+            "slug": "x",
+            "title": "X",
+            "cover": {
+                "public_url": "/covers/cache/x.jpg",
+                "thumbnail_url": "/covers/cache/x-thumb.jpg",
+                "responsive_variants": [
+                    {"url": "/covers/cache/x-200w.jpg", "format": "jpg", "width": 200},
+                    {"url": "/covers/cache/x-400w.jpg", "format": "jpg", "width": 400},
+                    {"url": "/covers/cache/x-800w.jpg", "format": "jpg", "width": 800}
+                ]
+            }
+        }));
+        let cover = book.cover.as_ref().expect("cover");
+        assert_eq!(
+            cover.for_variant(CoverVariant::Thumb).src,
+            "/covers/cache/x-200w.jpg"
+        );
+        assert_eq!(
+            cover.for_variant(CoverVariant::Card).src,
+            "/covers/cache/x-400w.jpg"
+        );
+        assert_eq!(
+            book.cover_for(CoverVariant::Record).expect("record").src,
+            "/covers/cache/x-800w.jpg"
+        );
     }
 }

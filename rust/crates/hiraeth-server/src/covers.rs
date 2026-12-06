@@ -151,14 +151,19 @@ pub(crate) async fn cover_file(State(state): State<AppState>, Path(raw): Path<St
     {
         let key = format!("covers/cache/{}", cover.name);
         let key_for_log = key.clone();
-        let fetched = tokio::task::spawn_blocking(move || store.get(&key)).await;
+        let fetched = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || store.get(&key)),
+        )
+        .await;
         match fetched {
-            Ok(Ok(Some(bytes))) => {
+            Ok(Ok(Ok(Some(bytes)))) => {
                 body = Some(bytes);
             }
-            Ok(Ok(None)) => {}
-            Ok(Err(error)) => eprintln!("cover refill {key_for_log} failed: {error}"),
-            Err(error) => eprintln!("cover refill worker failed: {error}"),
+            Ok(Ok(Ok(None))) => {}
+            Ok(Ok(Err(error))) => eprintln!("cover refill {key_for_log} failed: {error}"),
+            Ok(Err(error)) => eprintln!("cover refill worker failed: {error}"),
+            Err(_) => eprintln!("cover refill {key_for_log} timed out"),
         }
     }
 
@@ -872,7 +877,9 @@ mod tests {
 
     fn state(cache_root: &FsPath, store: Option<Arc<dyn CoverStore>>) -> AppState {
         AppState {
-            db: Arc::new(Mutex::new(Connection::open_in_memory().expect("db"))),
+            db: Arc::new(crate::ReadPool::from_connection(
+                Connection::open_in_memory().expect("db"),
+            )),
             db_path: cache_root.join("test.db"),
             site: cache_root.to_path_buf(),
             assets: cache_root.to_path_buf(),
@@ -881,6 +888,9 @@ mod tests {
             cover_store: store,
             redirects: Arc::new(HashMap::new()),
             cache: Arc::new(Mutex::new(ResponseCache::new(8))),
+            static_first: false,
+            static_cache: Arc::new(Mutex::new(crate::StaticResponseCache::new())),
+            base_url: "https://hiraeth.test".to_string(),
         }
     }
 

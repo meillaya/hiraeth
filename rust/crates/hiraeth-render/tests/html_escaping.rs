@@ -198,6 +198,7 @@ fn attribute_break_payloads_are_escaped_not_interpreted() {
         jpg_srcset: Some(format!("/covers/cache/{ATTR_BREAK}.jpg 400w")),
         webp_srcset: Some(format!("/covers/cache/{ATTR_BREAK}.webp 400w")),
         sizes: "(max-width: 760px) 45vw, 320px".to_string(),
+        jpg_candidates: vec![(400, format!("/covers/cache/{ATTR_BREAK}.jpg"))],
     });
 
     let html = book(Some(&model), &[]);

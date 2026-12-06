@@ -66,6 +66,12 @@ BasicAuth `/admin`/`/ops`, and the cover proxy from one process so the SQLite
 volume has exactly one writer. `hiraeth serve`/`worker` remain available for
 split development topologies.
 
+Public pages are static-first by default (`HIRAETH_STATIC_FIRST=true`). The
+pre-rendered tree is served through a bounded ETag/gzip response cache; the
+dynamic renderer remains a bounded fallback if a page is missing. SQLite reads
+use a small read-only pool (`HIRAETH_READ_CONNECTIONS`, default 4) and bulk book
+loading so list and publisher pages never issue per-book queries.
+
 The private fetch service:
 
 ```sh
@@ -107,12 +113,20 @@ QA parity harness (Python tooling; not a runtime dependency):
 ```sh
 python3 scripts/qa/rust/check_parity.py
 python3 scripts/qa/rust/check_api.py
+python3 scripts/qa/rust/check_covers.py --db tmp/prod-migrated.db
+python3 scripts/qa/rust/bench_http.py --db tmp/prod-migrated.db \
+  --site artifacts/qa/rust/export-prod-live --mode static \
+  --output artifacts/perf/after-static.json
+python3 scripts/qa/rust/check_perf.py --static artifacts/perf/after-static.json \
+  --dynamic artifacts/perf/after-dynamic.json
+node scripts/qa/rust/browser_qa.js --base-url http://127.0.0.1:4000
 ```
 
 Measured evidence, methods, and budgets are in `bench/EVIDENCE.md`,
 `bench/budgets.toml`, and `rust/SCHEMA.md`. Current gates: 12/12 HTML parity
 routes, 17/17 API contract checks, 7,565/7,565 migrated book payloads exact,
-1.62 s export, 39,976,960 B SQLite, 12/12 safe cover/read tests.
+309 Rust tests, 0.2–0.4 ms static p95, 27 reissue covers moved to the newest
+trade artwork, and a publish-stable 7,624-page export.
 
 ## Deployment
 
@@ -125,6 +139,9 @@ runtime. Required environment:
 
 - `HIRAETH_DB_PATH` — SQLite file on the persistent volume.
 - `HIRAETH_BASE_URL` — canonical origin for sitemap/robots.
+- `HIRAETH_SITE` — static export directory (`/data/site` in the image).
+- `HIRAETH_STATIC_FIRST` — serve the static export first (default true).
+- `HIRAETH_READ_CONNECTIONS` — read-only SQLite pool size (default 4).
 - `HIRAETH_ADMIN_USERNAME` / `HIRAETH_ADMIN_PASSWORD` — admin console.
 - `HIRAETH_OPS_USERNAME` / `HIRAETH_OPS_PASSWORD` — ops/audit.
 - `FETCHD_URL` / `FETCHD_TOKEN` — worker → fetchd HMAC.

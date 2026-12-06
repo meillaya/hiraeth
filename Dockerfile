@@ -50,6 +50,8 @@ ENV HIRAETH_DB_PATH=/data/hiraeth.db \
     HIRAETH_SITE=/data/site \
     HIRAETH_PROVIDER_MANIFESTS_DIR=/app/priv/catalog_sources/provider_manifests \
     HIRAETH_BIND=0.0.0.0 \
+    HIRAETH_STATIC_FIRST=true \
+    HIRAETH_READ_CONNECTIONS=4 \
     FETCHD_MANIFESTS_DIR=/app/priv/catalog_sources/provider_manifests \
     OBSCURA_BIN=/usr/local/bin/obscura
 

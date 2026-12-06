@@ -13,29 +13,53 @@ pub fn cover(book: &Book, variant: CoverVariant) -> String {
 }
 
 fn cover_markup(book: &Book, cover: &Cover) -> String {
-    let webp = cover
-        .webp_srcset
-        .as_deref()
-        .map(|srcset| {
-            format!(
-                r##"<source type="image/webp" srcset="{srcset}" sizes="{sizes}">"##,
-                srcset = escape(srcset),
-                sizes = escape(&cover.sizes)
-            )
-        })
-        .unwrap_or_default();
+    // Responsive `srcset` is reserved for the large hero/record artwork.
+    // Cards, thumbnails, and result rows use one right-sized JPEG; emitting
+    // three candidates for every related card would add several KB per page.
+    let responsive = cover.sizes.contains("92vw") || cover.sizes.contains("90vw");
+    let webp = if responsive {
+        cover
+            .webp_srcset
+            .as_deref()
+            .filter(|srcset| !srcset.is_empty())
+            .map(|srcset| {
+                format!(
+                    r##"<source type="image/webp" srcset="{srcset}" sizes="{sizes}">"##,
+                    srcset = escape(srcset),
+                    sizes = escape(&cover.sizes)
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let jpg = if responsive {
+        cover
+            .jpg_srcset
+            .as_deref()
+            .filter(|srcset| !srcset.is_empty())
+            .map(|srcset| {
+                format!(
+                    r##"srcset="{srcset}" sizes="{sizes}" "##,
+                    srcset = escape(srcset),
+                    sizes = escape(&cover.sizes)
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     format!(
         r##"<figure id="public-cover-{slug}" class="sb-cover-figure">
   <picture>
     {webp}
-    <img src="{src}" srcset="{jpg}" sizes="{sizes}" alt="Cover for {title}" loading="{loading}" decoding="async" fetchpriority="{priority}" width="400" height="600" class="sb-cover-image">
+    <img src="{src}" {jpg}alt="Cover for {title}" loading="{loading}" decoding="async" fetchpriority="{priority}" width="400" height="600" class="sb-cover-image">
   </picture>
 </figure>"##,
         slug = escape(&book.slug),
         webp = webp,
         src = escape(&cover.src),
-        jpg = escape(cover.jpg_srcset.as_deref().unwrap_or("")),
-        sizes = escape(&cover.sizes),
+        jpg = jpg,
         title = escape(&book.title),
         loading = if matches!(
             cover.sizes.as_str(),
@@ -440,6 +464,32 @@ mod tests {
         let html = cover(&book(), CoverVariant::Card);
         assert!(html.contains("missing-cover-example"));
         assert!(!html.contains("<img"));
+    }
+
+    fn covered_book() -> Book {
+        Book::from_value(&json!({
+            "id": "1",
+            "slug": "example",
+            "title": "Example",
+            "cover": {
+                "public_url": "/covers/cache/x.jpg",
+                "responsive_variants": [
+                    {"url": "/covers/cache/x-200w.jpg", "format": "jpg", "width": 200},
+                    {"url": "/covers/cache/x-400w.jpg", "format": "jpg", "width": 400},
+                    {"url": "/covers/cache/x-800w.jpg", "format": "jpg", "width": 800}
+                ]
+            }
+        }))
+    }
+
+    #[test]
+    fn cards_use_one_right_sized_jpeg_and_keep_srcset_for_record_art() {
+        let card = cover(&covered_book(), CoverVariant::Card);
+        assert!(card.contains("/covers/cache/x-400w.jpg"));
+        assert!(!card.contains("srcset="));
+        let record = cover(&covered_book(), CoverVariant::Record);
+        assert!(record.contains("srcset="));
+        assert!(record.contains("/covers/cache/x-800w.jpg"));
     }
 
     #[test]
