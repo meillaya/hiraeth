@@ -284,6 +284,7 @@ async fn static_first(
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=60, stale-while-revalidate=300"),
     );
+    add_security_headers(&mut headers);
     (StatusCode::OK, headers, body).into_response()
 }
 
@@ -318,6 +319,7 @@ async fn compress_and_etag(request: Request<Body>, next: Next) -> Response {
         return response;
     }
     let (mut parts, body) = response.into_parts();
+    add_security_headers(&mut parts.headers);
     let Ok(bytes) = to_bytes(body, usize::MAX).await else {
         return Response::from_parts(parts, Body::empty());
     };
