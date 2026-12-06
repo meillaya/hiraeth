@@ -4461,6 +4461,7 @@ fn load_export_corpus(conn: &Connection) -> Result<ExportCorpus> {
     }
 
     let mut books: Vec<RenderBook> = Vec::with_capacity(works.len());
+    let mut work_to_book: Vec<Option<usize>> = vec![None; works.len()];
     let mut book_is_book: Vec<bool> = Vec::with_capacity(works.len());
     let mut book_latest: Vec<Option<i64>> = Vec::with_capacity(works.len());
     let mut by_slug: HashMap<String, usize> = HashMap::new();
@@ -4529,6 +4530,7 @@ fn load_export_corpus(conn: &Connection) -> Result<ExportCorpus> {
             cover,
         );
         let book = RenderBook::from_value(&value);
+        work_to_book[index] = Some(books.len());
         by_slug.insert(book.slug.clone(), books.len());
         books.push(book);
         book_is_book.push(work.is_book);
@@ -4576,8 +4578,17 @@ fn load_export_corpus(conn: &Connection) -> Result<ExportCorpus> {
         }
     }
 
+    // `publisher_latest` is keyed by work index; `books` skips works without
+    // editions, so remap before indexing.
     let mut publisher_books: HashMap<String, Vec<usize>> = HashMap::new();
     for (slug, members) in publisher_latest {
+        let mut members_by_book: HashMap<usize, Option<i64>> = HashMap::new();
+        for (work_index, latest) in members {
+            if let Some(Some(book_index)) = work_to_book.get(work_index) {
+                members_by_book.insert(*book_index, latest);
+            }
+        }
+        let members = members_by_book;
         let mut indices: Vec<usize> = members.keys().copied().collect();
         indices.sort_by(|&a, &b| {
             members[&b]
