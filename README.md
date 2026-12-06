@@ -118,8 +118,10 @@ routes, 17/17 API contract checks, 7,565/7,565 migrated book payloads exact,
 
 `Dockerfile` builds one image used by both services: `HIRAETH_ROLE=all` for the
 app (SQLite volume, web + worker + export) and `HIRAETH_ROLE=fetchd` for the
-private fetch service. An optional 7-day soak probe uses the same image with
-`HIRAETH_ROLE=soak`. Required environment:
+private fetch service. A 7-day soak probe uses the same image with
+`HIRAETH_ROLE=soak`. The previous Phoenix worker, Python sidecar, and Postgres
+service are decommissioned; a logical Postgres backup is retained outside the
+runtime. Required environment:
 
 - `HIRAETH_DB_PATH` — SQLite file on the persistent volume.
 - `HIRAETH_BASE_URL` — canonical origin for sitemap/robots.

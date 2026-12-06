@@ -386,7 +386,7 @@ budgets are met or pending measurement.
 | App service | `web`, image `Dockerfile` default `app`, `HIRAETH_ROLE=all`, `/data` volume |
 | Fetch service | `fetchd`, same image, `HIRAETH_ROLE=fetchd`, private networking, 16 manifests, Obscura configured |
 | Soak service | `soak`, same image, `HIRAETH_ROLE=soak`, 604800 s, 10 s interval, JSONL on `/data` |
-| Old services | `worker` and `sidecar` deleted; `Postgres` scaled to 0 and retained as rollback |
+| Old services | `worker`, `sidecar`, and `Postgres` deleted; Postgres dump retained locally (`tmp/prod-postgres.dump`, 33 MB, 233 TOC entries, SHA-256 `9883f7c7…`) |
 | First boot | Postgres→SQLite migration inside the volume, provider sources seeded from 16 manifests |
 | Live API | 7,607 works (production corpus includes 42 non-local works) |
 | Static-first | public pages served from `/data/site`; home/book 0.11 s over the public edge, API 0.16 s |
@@ -398,10 +398,10 @@ budgets are met or pending measurement.
 
 First boot migrated the production catalogue and seeded all 16 provider
 sources; the worker immediately fetched through the private fetchd service.
-The 7-day soak started 2026-12-06T05:46:58Z (final deploy) and runs until
-2026-12-13T05:46:58Z; it probes `/health`, `/ready`, home, browse, a book,
+The 7-day soak started 2026-12-06T05:49Z (final deploy) and runs until
+2026-12-13T05:49Z; it probes `/health`, `/ready`, home, browse, a book,
 the 24-item API, and the sitemap every 10 s and writes JSONL to its volume.
-Postgres is stopped but retained with its volume for the rollback window.
+Postgres has been deleted after a verified custom-format backup; the SQLite volume is the only runtime database.
 Cloudflare/R2 static delivery still requires a Cloudflare API token/public
 bucket hostname; the app origin serves the exact same static tree first and
 falls back to dynamic rendering. R2 upload credentials and the SigV4 publish
