@@ -33,7 +33,6 @@ ENV HIRAETH_DB_PATH=/data/hiraeth.db \
     HIRAETH_PROVIDER_MANIFESTS_DIR=/app/priv/catalog_sources/provider_manifests \
     HIRAETH_BIND=0.0.0.0
 
-VOLUME ["/data"]
 EXPOSE 4000
 
 
