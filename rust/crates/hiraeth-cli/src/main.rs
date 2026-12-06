@@ -19,6 +19,9 @@ fn main() -> Result<()> {
         Some("import") => import(&args[1..]),
         Some("stats") => stats_command(&args[1..]),
         Some("serve") => serve_command(&args[1..]),
+        Some("all") => all_command(&args[1..]),
+        Some("soak") => soak_command(&args[1..]),
+        Some("entrypoint") => entrypoint_command(),
         Some("export-index") => export_index_command(&args[1..]),
         Some("export-site") => export_site_command(&args[1..]),
         Some("publish-plan") => publish_plan_command(&args[1..]),
@@ -885,7 +888,7 @@ fn unix_seconds() -> i64 {
         .unwrap_or(0)
 }
 
-fn worker_command(args: &[String]) -> Result<()> {
+fn run_worker(args: &[String]) -> Result<()> {
     let db = option(args, "--db")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_DB));
@@ -1110,6 +1113,314 @@ fn worker_command(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn worker_command(args: &[String]) -> Result<()> {
+    run_worker(args)
+}
+
+/// Single-process production mode: export the static tree, run the canonical
+/// worker loop in a background thread, and serve the read paths. This is the
+/// deployment shape for a SQLite volume that can only be mounted by one
+/// service.
+fn all_command(args: &[String]) -> Result<()> {
+    let db = option(args, "--db")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_DB));
+    let site = option(args, "--site")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("artifacts/qa/rust/export-site"));
+    let port = option(args, "--port")
+        .map(|value| value.parse::<u16>())
+        .transpose()
+        .context("parse --port")?
+        .unwrap_or(4000);
+    let base_url = option(args, "--base-url")
+        .or_else(|| std::env::var("HIRAETH_BASE_URL").ok())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "https://hiraeth.up.railway.app".to_string());
+
+    if !flag(args, "--skip-export") {
+        let started = std::time::Instant::now();
+        let summary = hiraeth_server::export_site(&db, &site, &base_url)
+            .context("export the static site before serving")?;
+        println!(
+            "{}",
+            serde_json::to_string(&json!({
+                "event": "startup.export",
+                "site": site.display().to_string(),
+                "elapsed_ms": started.elapsed().as_millis(),
+                "summary": summary,
+            }))?
+        );
+    }
+
+    let mut worker_args = vec!["--db".to_string(), db.display().to_string()];
+    for name in [
+        "--fetchd-url",
+        "--manifests-dir",
+        "--snapshot-root",
+        "--interval-seconds",
+        "--lease-seconds",
+    ] {
+        if let Some(value) = option(args, name) {
+            worker_args.push(name.to_string());
+            worker_args.push(value);
+        }
+    }
+    if flag(args, "--auto-approve") {
+        worker_args.push("--auto-approve".to_string());
+    }
+    std::thread::spawn(move || {
+        if let Err(error) = run_worker(&worker_args) {
+            eprintln!(
+                "{}",
+                serde_json::to_string(&json!({
+                    "event": "worker.error",
+                    "error": error.to_string(),
+                }))
+                .unwrap_or_else(|_| "{\"event\":\"worker.error\"}".to_string())
+            );
+        }
+    });
+
+    println!(
+        "{}",
+        serde_json::to_string(&json!({
+            "event": "startup.all",
+            "db": db.display().to_string(),
+            "site": site.display().to_string(),
+            "port": port,
+        }))?
+    );
+    hiraeth_server::serve_blocking(db, site, port)
+}
+
+fn soak_command(args: &[String]) -> Result<()> {
+    let base_url = option(args, "--base-url")
+        .or_else(|| std::env::var("HIRAETH_BASE_URL").ok())
+        .unwrap_or_else(|| "http://127.0.0.1:4000".to_string());
+    let base_url = base_url.trim_end_matches('/').to_string();
+    let duration_seconds = option(args, "--duration-seconds")
+        .map(|value| value.parse::<u64>())
+        .transpose()
+        .context("parse --duration-seconds")?
+        .or_else(|| {
+            std::env::var("HIRAETH_SOAK_DURATION_SECONDS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+        })
+        .unwrap_or(604_800);
+    let interval_seconds = option(args, "--interval-seconds")
+        .map(|value| value.parse::<u64>())
+        .transpose()
+        .context("parse --interval-seconds")?
+        .unwrap_or(10)
+        .max(1);
+    let out = option(args, "--out")
+        .or_else(|| std::env::var("HIRAETH_SOAK_OUT").ok())
+        .map(PathBuf::from);
+    if let Some(path) = &out
+        && let Some(parent) = path.parent()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let paths = [
+        "/health",
+        "/ready",
+        "/",
+        "/browse",
+        "/books/dalkey-archive-the-middle-bone",
+        "/api/v1/books?page_size=24",
+        "/sitemap.xml",
+    ];
+    let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_secs(duration_seconds);
+    let mut cycle = 0u64;
+    let mut requests = 0u64;
+    let mut failures = 0u64;
+    let mut latencies = Vec::new();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(20)))
+        .http_status_as_error(false)
+        .user_agent("HiraethSoak/0.1")
+        .build()
+        .into();
+    let mut out_file = match &out {
+        Some(path) => Some(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?,
+        ),
+        None => None,
+    };
+    use std::io::Write;
+    while std::time::Instant::now() < deadline {
+        cycle += 1;
+        for path in paths {
+            let url = format!("{base_url}{path}");
+            let started_request = std::time::Instant::now();
+            let result = agent.get(&url).call();
+            let elapsed_ms = started_request.elapsed().as_millis() as u64;
+            requests += 1;
+            latencies.push(elapsed_ms);
+            let (status, bytes, error) = match result {
+                Ok(mut response) => {
+                    let status = response.status().as_u16();
+                    let bytes = response
+                        .body_mut()
+                        .with_config()
+                        .limit(16 * 1024 * 1024)
+                        .read_to_vec()
+                        .map(|body| body.len() as u64)
+                        .unwrap_or(0);
+                    (status, bytes, None)
+                }
+                Err(error) => (0u16, 0u64, Some(error.to_string())),
+            };
+            let ok = status == 200;
+            if !ok {
+                failures += 1;
+            }
+            let record = json!({
+                "ts": unix_seconds(),
+                "cycle": cycle,
+                "path": path,
+                "status": status,
+                "bytes": bytes,
+                "ms": elapsed_ms,
+                "ok": ok,
+                "error": error,
+            });
+            let line = serde_json::to_string(&record)?;
+            println!("{line}");
+            if let Some(file) = out_file.as_mut() {
+                writeln!(file, "{line}")?;
+                file.flush()?;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(interval_seconds));
+    }
+    latencies.sort_unstable();
+    let p95 = latencies
+        .get(((latencies.len() as f64 * 0.95) as usize).saturating_sub(1))
+        .copied()
+        .unwrap_or(0);
+    let summary = json!({
+        "event": "soak.summary",
+        "base_url": base_url,
+        "duration_seconds": started.elapsed().as_secs(),
+        "cycles": cycle,
+        "requests": requests,
+        "failures": failures,
+        "error_rate": if requests == 0 { 0.0 } else { failures as f64 / requests as f64 },
+        "p95_ms": p95,
+        "max_ms": latencies.last().copied().unwrap_or(0),
+    });
+    println!("{}", serde_json::to_string(&summary)?);
+    if let Some(file) = out_file.as_mut() {
+        writeln!(file, "{}", serde_json::to_string(&summary)?)?;
+    }
+    Ok(())
+}
+
+fn entrypoint_command() -> Result<()> {
+    let role = std::env::var("HIRAETH_ROLE")
+        .unwrap_or_else(|_| "all".to_string())
+        .trim()
+        .to_ascii_lowercase();
+    let db = std::env::var("HIRAETH_DB_PATH").unwrap_or_else(|_| DEFAULT_DB.to_string());
+    let site =
+        std::env::var("HIRAETH_SITE").unwrap_or_else(|_| "artifacts/qa/rust/export-g6".to_string());
+    let port = std::env::var("HIRAETH_PORT").unwrap_or_else(|_| "4000".to_string());
+    if matches!(role.as_str(), "" | "all" | "app" | "worker") {
+        bootstrap_database(std::path::Path::new(&db))?;
+    }
+    let mut args = vec![
+        "--db".to_string(),
+        db,
+        "--site".to_string(),
+        site,
+        "--port".to_string(),
+        port,
+    ];
+    if let Ok(url) = std::env::var("FETCHD_URL")
+        && !url.trim().is_empty()
+    {
+        args.push("--fetchd-url".to_string());
+        args.push(url);
+    }
+    if let Ok(dir) = std::env::var("HIRAETH_PROVIDER_MANIFESTS_DIR") {
+        args.push("--manifests-dir".to_string());
+        args.push(dir);
+    }
+    if std::env::var("HIRAETH_AUTO_APPROVE")
+        .map(|value| matches!(value.trim(), "true" | "1" | "yes"))
+        .unwrap_or(false)
+    {
+        args.push("--auto-approve".to_string());
+    }
+    match role.as_str() {
+        "" | "all" | "app" => all_command(&args),
+        "serve" | "web" => serve_command(&args),
+        "worker" => worker_command(&args),
+        "soak" => soak_command(&args),
+        other => bail!("unknown HIRAETH_ROLE {other:?}; use all|serve|worker|soak"),
+    }
+}
+
+/// First-boot Postgres→SQLite migration inside the deployed volume. The
+/// migration is transactional and idempotent; a marker prevents reruns after a
+/// successful cutover.
+fn bootstrap_database(db: &std::path::Path) -> Result<()> {
+    let marker = db.with_extension("migrated");
+    if marker.exists() {
+        return Ok(());
+    }
+    let ready = db
+        .metadata()
+        .map(|metadata| metadata.len() > 1_000_000)
+        .unwrap_or(false);
+    if ready {
+        let _ = std::fs::write(&marker, b"existing\n");
+        return Ok(());
+    }
+    let Ok(url) = std::env::var("DATABASE_URL") else {
+        return Ok(());
+    };
+    if url.trim().is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = db.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let binary = std::env::var("HIRAETH_MIGRATE_BIN")
+        .unwrap_or_else(|_| "/usr/local/bin/hiraeth-migrate".to_string());
+    let report = db.with_extension("migrate-report.json");
+    println!(
+        "{}",
+        serde_json::to_string(&json!({
+            "event": "startup.migrate",
+            "db": db.display().to_string(),
+            "report": report.display().to_string(),
+        }))?
+    );
+    let status = std::process::Command::new(&binary)
+        .arg("--postgres-url")
+        .arg(&url)
+        .arg("--db")
+        .arg(db)
+        .arg("--report")
+        .arg(&report)
+        .status()
+        .with_context(|| format!("run {binary}"))?;
+    if !status.success() {
+        bail!("Postgres to SQLite migration failed with {status}");
+    }
+    std::fs::write(&marker, b"migrated\n")?;
+    Ok(())
+}
+
 fn worker_fetchd_client(args: &[String]) -> Result<Option<crate::fetchd::FetchdClient>> {
     let url = option(args, "--fetchd-url")
         .or_else(|| std::env::var("FETCHD_URL").ok())
@@ -1168,6 +1479,9 @@ fn usage() {
            hiraeth import [--dir <dataset-dir>] [--db <sqlite-file>] [--reset]\n\
            hiraeth stats  [--db <sqlite-file>]\n\
            hiraeth serve  [--db <sqlite-file>] [--site <static-dir>] [--port <port>]\n\
+           hiraeth all    [--db <sqlite-file>] [--site <static-dir>] [--port <port>] [--skip-export]\n\
+           hiraeth soak   [--base-url <url>] [--duration-seconds <n>] [--interval-seconds <n>] [--out <file>]\n\
+           hiraeth entrypoint   # HIRAETH_ROLE=all|serve|worker|soak\n\
            hiraeth export-index [--db <sqlite-file>] [--out <dir>] [--base-url <url>]\n\
            hiraeth export-site  [--db <sqlite-file>] [--out <dir>] [--base-url <url>]\n\
            hiraeth publish-plan --previous <manifest> --current <manifest>\n\

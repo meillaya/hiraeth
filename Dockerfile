@@ -22,13 +22,14 @@ FROM gcr.io/distroless/cc-debian12 AS runtime
 
 WORKDIR /app
 COPY --from=builder /app/rust/target/release/hiraeth /usr/local/bin/hiraeth
+COPY --from=builder /app/rust/target/release/hiraeth-migrate /usr/local/bin/hiraeth-migrate
 COPY priv/catalog_sources/provider_manifests /app/priv/catalog_sources/provider_manifests
 COPY priv/static/fonts /app/priv/static/fonts
 COPY priv/static/images /app/priv/static/images
 COPY priv/static/favicon.ico /app/priv/static/favicon.ico
 
 ENV HIRAETH_DB_PATH=/data/hiraeth.db \
-    HIRAETH_SITE=/app/site \
+    HIRAETH_SITE=/data/site \
     HIRAETH_PROVIDER_MANIFESTS_DIR=/app/priv/catalog_sources/provider_manifests \
     HIRAETH_BIND=0.0.0.0
 
@@ -36,7 +37,7 @@ VOLUME ["/data"]
 EXPOSE 4000
 
 
-CMD ["hiraeth", "serve", "--db", "/data/hiraeth.db", "--site", "/app/site", "--port", "4000"]
+CMD ["hiraeth", "entrypoint"]
 
 FROM debian:bookworm-slim AS obscura
 
@@ -74,3 +75,7 @@ ENV FETCHD_BIND=0.0.0.0:8000 \
 EXPOSE 8000
 
 CMD ["hiraeth-fetchd"]
+
+# Default build target for Railway/Railway-like builders that do not select a
+# stage: the app image (web + worker + export in one process).
+FROM runtime AS app

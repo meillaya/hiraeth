@@ -19,6 +19,7 @@ help:
 	  'make import     # import the governed corpus into $(DB)' \
 	  'make providers  # seed provider_sources from the 16 manifests' \
 	  'make export     # render the static site into $(SITE)' \
+	  'make all        # export + worker + serve from one process (production shape)' \
 	  'make serve      # serve $(SITE) on 127.0.0.1:4000' \
 	  'make worker     # run the canonical worker loop' \
 	  'make covers     # backfill missing cover cache entries' \
@@ -53,6 +54,9 @@ export:
 
 serve:
 	$(RELEASE)/hiraeth serve --db $(DB) --site $(SITE) --port 4000
+
+all:
+	$(RELEASE)/hiraeth all --db $(DB) --site $(SITE) --port 4000 --base-url $(BASE_URL)
 
 worker:
 	$(RELEASE)/hiraeth worker --db $(DB) --manifests-dir priv/catalog_sources/provider_manifests

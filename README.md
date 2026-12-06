@@ -60,9 +60,11 @@ rust/target/release/hiraeth serve \
 rust/target/release/hiraeth worker --db tmp/hiraeth.db
 ```
 
-`hiraeth serve` provides the public pages, `/api/v1`, BasicAuth `/admin` and
-`/ops`, and the cover proxy. `hiraeth worker` claims canonical jobs, enqueues
-due provider runs, and runs bounded cover/export work.
+`hiraeth all` is the production shape: it exports the static tree, starts the
+canonical worker loop in-process, and serves the public pages, `/api/v1`,
+BasicAuth `/admin`/`/ops`, and the cover proxy from one process so the SQLite
+volume has exactly one writer. `hiraeth serve`/`worker` remain available for
+split development topologies.
 
 The private fetch service:
 
@@ -114,9 +116,11 @@ routes, 17/17 API contract checks, 7,565/7,565 migrated book payloads exact,
 
 ## Deployment
 
-`Dockerfile` builds the release image. Railway runs `web` (`hiraeth serve`),
-`worker` (`hiraeth worker`), and `fetchd` (`hiraeth-fetchd`) services against a
-persistent SQLite volume. Required environment:
+`Dockerfile` builds the app image (`CMD hiraeth entrypoint`, role `all` by
+default); `Dockerfile.fetchd` builds the private fetch image. Railway runs one
+app service with the SQLite volume, one private `fetchd` service, and an
+optional 7-day `soak` service using the same app image with
+`HIRAETH_ROLE=soak`. Required environment:
 
 - `HIRAETH_DB_PATH` — SQLite file on the persistent volume.
 - `HIRAETH_BASE_URL` — canonical origin for sitemap/robots.

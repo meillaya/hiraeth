@@ -103,12 +103,13 @@ python3 scripts/qa/rust/check_api.py
 
 ## DEPLOYMENT
 
-`Dockerfile` builds the release binaries. Railway runs `web`
-(`hiraeth serve`), `worker` (`hiraeth worker`), and `fetchd`
-(`hiraeth-fetchd` + Obscura). SQLite lives on one persistent volume with a
-single writer (`worker`) and read-only server connections. Static HTML/JSON is
-published from `publish-r2` through Cloudflare; `/api/*`, `/admin/*`, `/ops`,
-`/health`, `/ready`, and `/covers/cache/*` route to the Rust origin.
+`Dockerfile` builds the app image (`hiraeth entrypoint`, role `all`):
+`hiraeth all` exports the site, runs the worker loop in-process, and serves
+from one SQLite writer. `Dockerfile.fetchd` builds the private fetch service;
+Railway runs app + fetchd, and an optional 7-day `soak` service uses the app
+image with `HIRAETH_ROLE=soak`. Static HTML/JSON is published from
+`publish-r2` through Cloudflare; `/api/*`, `/admin/*`, `/ops`, `/health`,
+`/ready`, and `/covers/cache/*` route to the Rust origin.
 
 Required env: `HIRAETH_DB_PATH`, `HIRAETH_BASE_URL`, admin/ops BasicAuth
 credentials, `FETCHD_URL`/`FETCHD_TOKEN`, `FETCHD_MANIFESTS_DIR`, `OBSCURA_BIN`,
