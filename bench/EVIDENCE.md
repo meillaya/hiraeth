@@ -398,8 +398,8 @@ budgets are met or pending measurement.
 
 First boot migrated the production catalogue and seeded all 16 provider
 sources; the worker immediately fetched through the private fetchd service.
-The 7-day soak started 2026-12-06T05:55:17Z (final deploy) and runs until
-2026-12-13T05:55:17Z; it probes `/health`, `/ready`, home, browse, a book,
+The 7-day soak started 2026-12-06T06:40Z (final restart) and runs until
+2026-12-13T06:40Z; it probes `/health`, `/ready`, home, browse, a book,
 the 24-item API, and the sitemap every 10 s and writes JSONL to its volume.
 Postgres has been deleted after a verified custom-format backup; the SQLite volume is the only runtime database.
 Cloudflare/R2 static delivery still requires a Cloudflare API token/public
