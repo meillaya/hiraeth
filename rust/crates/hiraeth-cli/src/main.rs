@@ -1335,6 +1335,7 @@ fn entrypoint_command() -> Result<()> {
     let port = std::env::var("HIRAETH_PORT").unwrap_or_else(|_| "4000".to_string());
     if matches!(role.as_str(), "" | "all" | "app" | "worker") {
         bootstrap_database(std::path::Path::new(&db))?;
+        ensure_provider_sources(std::path::Path::new(&db))?;
     }
     let mut args = vec![
         "--db".to_string(),
@@ -1378,6 +1379,36 @@ fn entrypoint_command() -> Result<()> {
         }
         other => bail!("unknown HIRAETH_ROLE {other:?}; use all|serve|worker|fetchd|soak"),
     }
+}
+
+/// Seed `provider_sources` from the governed manifests on first boot. Cheap,
+/// idempotent, and skipped when a migrated database already has sources.
+fn ensure_provider_sources(db: &std::path::Path) -> Result<()> {
+    let dir = std::env::var("HIRAETH_PROVIDER_MANIFESTS_DIR")
+        .unwrap_or_else(|_| DEFAULT_MANIFEST_DIR.to_string());
+    let dir = PathBuf::from(dir);
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let mut store = hiraeth_store::Store::open(db)?;
+    let count: i64 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM provider_sources", [], |row| {
+            row.get(0)
+        })?;
+    if count > 0 {
+        return Ok(());
+    }
+    let summary = hiraeth_ingest::sync_provider_sources(&mut store, &dir, unix_seconds())?;
+    println!(
+        "{}",
+        serde_json::to_string(&json!({
+            "event": "startup.providers",
+            "directory": dir.display().to_string(),
+            "summary": summary,
+        }))?
+    );
+    Ok(())
 }
 
 /// First-boot Postgres→SQLite migration inside the deployed volume. The
