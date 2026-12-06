@@ -1,0 +1,113 @@
+name: Rust
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "rust/**"
+      - "assets/**"
+      - "priv/catalog_sources/**"
+      - "bench/**"
+      - "scripts/**"
+      - "Dockerfile"
+      - ".github/workflows/rust.yml"
+  pull_request:
+    paths:
+      - "rust/**"
+      - "assets/**"
+      - "priv/catalog_sources/**"
+      - "bench/**"
+      - "scripts/**"
+      - "Dockerfile"
+      - ".github/workflows/rust.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: rust-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: Rust gate
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked
+
+  corpus:
+    name: Corpus, fetchd, export and byte budgets
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - run: cargo build --release --locked
+      - name: Import governed corpus
+        run: |
+          ./target/release/hiraeth import \
+            --dir ../priv/catalog_sources/real_publishers \
+            --db /tmp/hiraeth.db --reset > /tmp/import.json
+          cat /tmp/import.json
+      - name: Assert corpus counts and storage budget
+        run: |
+          jq -e '
+            .summary.datasets == 23 and
+            .summary.records == 9415 and
+            .summary.works == 7565 and
+            .summary.editions == 9415 and
+            .summary.publishers == 19 and
+            .summary.contributors == 5780 and
+            .summary.series == 8 and
+            .summary.source_records == 9415 and
+            .summary.covers == 7617 and
+            .summary.identifiers == 9415 and
+            .summary.contributions == 15196
+          ' /tmp/import.json
+          test "$(stat -c%s /tmp/hiraeth.db)" -le 40000000
+      - name: Seed providers
+        run: |
+          ./target/release/hiraeth providers sync \
+            --dir ../priv/catalog_sources/provider_manifests \
+            --db /tmp/hiraeth.db > /tmp/providers.json
+          jq -e '.summary.manifests == 16 and (.summary.providers | length) == 16' /tmp/providers.json
+      - name: Export static site
+        run: |
+          /usr/bin/time -f '%e s wall, %M KiB maxrss' \
+            ./target/release/hiraeth export-site \
+            --db /tmp/hiraeth.db --out /tmp/site \
+            --base-url https://hiraeth.example > /tmp/export.json
+          cat /tmp/export.json
+      - name: Assert export contract and budgets
+        run: |
+          jq -e '
+            .pages == 7583 and
+            .manifest_files == 7609 and
+            .html_bytes <= 90000000
+          ' /tmp/export.json
+          test "$(stat -c%s /tmp/site/catalog.json)" -le 1200000
+          test "$(grep -c '<loc>' /tmp/site/sitemap.xml)" -eq 13357
+          test "$(wc -l < /tmp/site/_redirects)" -eq 501
+          test "$(find /tmp/site -name '*.html' | wc -l)" -eq 7584
+      - name: Publish plan is stable
+        run: |
+          ./target/release/hiraeth publish-plan \
+            --previous /tmp/site/site-manifest.json \
+            --current /tmp/site/site-manifest.json > /tmp/plan.json
+          jq -e '.added == 0 and .changed == 0 and .deleted == 0' /tmp/plan.json

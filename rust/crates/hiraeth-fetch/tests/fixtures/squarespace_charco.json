@@ -1,0 +1,45 @@
+{
+  "collection": {
+    "items": [
+      {
+        "id": "charco-cathedrals",
+        "title": "Cathedrals",
+        "fullUrl": "/bookstore/cathedrals",
+        "excerpt": "<h3>Claudia Piñeiro</h3><p>Translated by Frances Riddle</p>",
+        "assetUrl": "https://static1.squarespace.com/static/583cb891/5840506a/book-1/1762952699163/",
+        "structuredContent": {
+          "variants": [{ "sku": "9781917260282", "price": 1199 }]
+        },
+        "categories": ["All", "Print"]
+      },
+      {
+        "id": "charco-cathedrals-ebook",
+        "title": "Cathedrals (eBook)",
+        "fullUrl": "/bookstore/cathedrals-ebook",
+        "excerpt": "<h3>Claudia Piñeiro</h3><p>Translated by Frances Riddle</p>",
+        "assetUrl": "https://images.squarespace-cdn.com/content/v1/583cb891/cathedrals-ebook.png",
+        "structuredContent": { "productType": 2, "variants": [] },
+        "categories": ["All", "Digital"]
+      },
+      {
+        "id": "charco-bundle",
+        "title": "2026 Fiction Bundle",
+        "fullUrl": "/bookstore/2026-bundle",
+        "categories": ["Bundles", "All"],
+        "assetUrl": "https://images.example.com/bundle.png",
+        "structuredContent": { "variants": [{ "sku": "2026Bundle" }] }
+      },
+      {
+        "id": "charco-placeholder",
+        "title": "Placeholder Cover Book",
+        "fullUrl": "/bookstore/placeholder-cover-book",
+        "excerpt": "<h3>Placeholder Author</h3>",
+        "assetUrl": "https://static1.squarespace.com/static/book-cover/",
+        "structuredContent": {
+          "variants": [{ "sku": "9781946022806", "price": 1199 }]
+        },
+        "categories": ["All", "Print"]
+      }
+    ]
+  }
+}

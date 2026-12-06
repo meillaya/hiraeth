@@ -1,6 +1,6 @@
 # Hiraeth Quiet Index Design System
 
-Source of truth: `Hiraeth - Quiet Index.dc.html` (`sha256: 730525162576d65c866a7a2620182f477765c31d6c3104a8490c206abdef744f`). This file defines Hiraeth's public production UI language. Phoenix LiveView/HEEx/Tailwind renders it; the reference's React/DC support script and remote Google Fonts are not runtime dependencies.
+Source of truth: `Hiraeth - Quiet Index.dc.html` (`sha256: 730525162576d65c866a7a2620182f477765c31d6c3104a8490c206abdef744f`). This file defines Hiraeth's public production UI language. The Rust renderer (`hiraeth-render`) and the checked-in `assets/css` layer render it; the reference's React/DC support script and remote Google Fonts are not runtime dependencies.
 
 ## 1. Atmosphere
 

@@ -1,0 +1,31 @@
+[package]
+name = "hiraeth-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+flate2.workspace = true
+hiraeth-covers = { path = "../hiraeth-covers" }
+hiraeth-fetch = { path = "../hiraeth-fetch" }
+hiraeth-ingest = { path = "../hiraeth-ingest" }
+hiraeth-render = { path = "../hiraeth-render" }
+hiraeth-store = { path = "../hiraeth-store" }
+rusqlite.workspace = true
+rusty-s3.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+time.workspace = true
+tokio.workspace = true
+ureq.workspace = true
+uuid.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+tempfile = "3"

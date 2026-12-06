@@ -1,0 +1,45 @@
+{
+  "products": [
+    {
+      "id": 101,
+      "handle": "the-fixture-book",
+      "title": "The Fixture Book",
+      "vendor": "Fixture Press",
+      "product_type": "Book",
+      "collections": ["Books"],
+      "tags": ["author-jane-doe", "translator-ana-silva"],
+      "body_html": "<p>A deterministic <strong>novel</strong> from the fixture press.</p>",
+      "published_at": "2024-03-12T09:00:00-04:00",
+      "images": [{ "src": "https://cdn.shopify.com/fixture-book.jpg" }],
+      "variants": [
+        { "id": 9001, "title": "Paperback", "sku": "9781593767358" },
+        { "id": 9002, "title": "Ebook", "sku": "" }
+      ]
+    },
+    {
+      "id": 102,
+      "handle": "store-gift-card",
+      "title": "Gift Card",
+      "vendor": "Fixture Press",
+      "product_type": "Gift Card",
+      "collections": ["Books"],
+      "tags": [],
+      "body_html": "<p>A gift card, not a book.</p>",
+      "images": [],
+      "variants": [{ "id": 9003, "title": "", "sku": "" }]
+    },
+    {
+      "id": 103,
+      "handle": "another-fixture",
+      "title": "Another Fixture",
+      "vendor": "John Smith",
+      "product_type": "Book",
+      "collections": ["Books"],
+      "tags": [],
+      "body_html": "<p>by John Smith</p>",
+      "published_at": "2023-01-05T00:00:00Z",
+      "images": [],
+      "variants": [{ "id": 9004, "title": "Hardcover", "sku": "" }]
+    }
+  ]
+}

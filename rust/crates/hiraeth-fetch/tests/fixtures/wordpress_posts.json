@@ -1,0 +1,52 @@
+[
+  {
+    "id": 42,
+    "date": "2024-03-12T09:00:00",
+    "link": "https://fixture.example/book/the-fixture-book",
+    "title": { "rendered": "The <em>Fixture</em> Book" },
+    "excerpt": { "rendered": "<p>A deterministic novel.</p><p>“Praise quote that should stop the description.”</p>" },
+    "content": { "rendered": "<p>Full description with ISBN 978-1-59376-735-8.</p>" },
+    "meta": [{ "key": "isbn_13", "value": "978-1-59376-735-8" }],
+    "tags": [{ "name": "Paperback" }],
+    "featured_media": 7,
+    "_embedded": {
+      "wp:featuredmedia": [
+        {
+          "source_url": "https://fixture.example/media/cover-large.jpg",
+          "media_details": {
+            "sizes": {
+              "thumbnail": {
+                "source_url": "https://fixture.example/media/cover-thumb.jpg",
+                "width": 150,
+                "height": 150
+              },
+              "large": {
+                "source_url": "https://fixture.example/media/cover-large.jpg",
+                "width": 800,
+                "height": 1200
+              }
+            }
+          }
+        }
+      ],
+      "wp:term": [
+        [
+          { "taxonomy": "post_tag", "name": "Paperback" },
+          { "taxonomy": "post_tag", "name": "Fiction" }
+        ]
+      ]
+    }
+  },
+  {
+    "id": 43,
+    "date": "2023-11-01T00:00:00",
+    "link": "https://evil.example/book/offsite",
+    "title": { "rendered": "Offsite Fixture" },
+    "excerpt": { "rendered": "<p>An offsite link must fall back to the API URL.</p>" },
+    "content": { "rendered": "" },
+    "meta": [],
+    "tags": [],
+    "featured_media": 0,
+    "_embedded": {}
+  }
+]

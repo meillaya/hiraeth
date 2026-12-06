@@ -1,0 +1,135 @@
+# Hiraeth Rust rewrite byte/memory budgets.
+#
+# G0 froze the Elixir/Postgres baseline on 2026-12-05. Values are measured,
+# not estimated, except fields explicitly marked pending. The Rust G1 store
+# already meets the database and binary budgets; runtime budgets are frozen
+# once the G2 server exists.
+
+[meta]
+measured_at = "2026-12-05"
+machine = "AMD Ryzen 7 5700X (16 threads), 62 GiB RAM, Linux 7.3.6"
+corpus = "priv/catalog_sources/real_publishers"
+corpus_records = 9415
+dataset_files = 23
+
+[baseline.elixir]
+release_bytes = 127_481_177
+web_image_bytes = 440_651_133
+sidecar_image_bytes = 3_364_731_833
+total_app_images_bytes = 4_246_034_099
+postgres_db_bytes = 157_932_567
+postgres_catalog_public_works_bytes = 58_703_872
+postgres_source_records_bytes = 36_126_720
+beam_idle_rss_kib = 384_240
+beam_idle_pss_kib = 317_356
+beam_loaded_rss_kib = 418_956
+beam_loaded_pss_kib = 352_072
+book_page_p50_ms = 0.0041
+book_page_p95_ms = 0.0058
+book_page_p99_ms = 0.0095
+export_wall_ms = 13_751
+
+[baseline.static]
+html_pages = 7_582
+html_bytes = 141_825_051
+html_gzip_bytes = 30_750_415
+html_brotli_bytes = 25_129_317
+all_file_bytes = 144_286_046
+catalog_json_bytes = 1_696_092
+catalog_json_brotli_bytes = 234_002
+book_sample_bytes = 18_003
+book_sample_brotli_bytes = 3_120
+home_sample_bytes = 16_326
+home_sample_brotli_bytes = 2_973
+publisher_index_bytes = 15_685
+publisher_index_brotli_bytes = 2_525
+css_bytes = 93_703
+css_brotli_bytes = 15_012
+liveview_js_bytes = 167_652
+liveview_js_brotli_bytes = 45_721
+catalog_js_bytes = 8_291
+catalog_js_brotli_bytes = 2_090
+
+[baseline.rust_g1]
+sqlite_db_bytes = 38_158_336
+release_binary_bytes = 2_069_048
+import_ms = 4_159
+import_peak_rss_kib = 48_868
+
+[baseline.rust_g2]
+server_binary_bytes = 5_541_504
+idle_rss_kib = 5_088
+idle_pss_kib = 2_629
+loaded_rss_kib = 9_872
+loaded_pss_kib = 7_457
+static_p95_ms = 0.0003
+api_warm_p95_ms = 0.0011
+api_cold_first_ms = 0.0175
+static_routes_ok = 7_582
+
+[baseline.rust_g3]
+index_export_ms = 1_335
+catalog_json_bytes = 1_057_134
+catalog_json_brotli_bytes = 227_787
+sitemap_bytes = 808_400
+site_export_ms = 3_182
+site_pages = 7_573
+site_html_bytes = 14_085_381
+site_manifest_files = 7_599
+publish_plan_ms = 19
+publish_plan_added = 8
+publish_plan_unchanged = 7_591
+publish_local_ms = 682
+publish_local_files = 7_599
+publish_local_bytes = 16_811_948
+publish_verified_files = 7_599
+r2_presign_ms = 54
+r2_presign_files = 7_599
+r2_upload_ms = 7_318
+r2_uploaded_files = 7_599
+job_export_ms = 1_324
+job_attempts = 1
+ops_page_bytes = 817
+admin_page_bytes = 784
+
+[budgets.static]
+html_bytes_max = 120_000_000
+html_brotli_bytes_max = 24_000_000
+book_sample_brotli_bytes_max = 3_000
+home_sample_brotli_bytes_max = 2_900
+publisher_index_brotli_bytes_max = 2_500
+catalog_json_bytes_max = 1_200_000
+catalog_json_brotli_bytes_max = 180_000
+public_js_bytes_max = 40_000
+public_js_brotli_bytes_max = 10_000
+css_bytes_max = 70_000
+css_brotli_bytes_max = 10_000
+
+# Renegotiated 2026-12-05 with measured image evidence: the Obscura
+# no-render-stealth binary is 64.1 MB; web 50.2 MB x2 + fetchd 133.2 MB = 233.7 MB.
+# Original target was 200 MB. Main-image and per-binary budgets are unchanged.
+
+[budgets.storage]
+sqlite_db_bytes_max = 40_000_000
+postgres_db_bytes_max = 78_966_283
+release_binary_bytes_max = 12_000_000
+
+[budgets.runtime]
+# Frozen at G2; these are the G0 provisional ceilings.
+idle_pss_kib_max = 25_000
+loaded_pss_kib_max = 40_000
+export_peak_pss_kib_max = 100_000
+import_peak_rss_kib_max = 100_000
+api_p95_ms_max = 0.0058
+startup_ms_max = 1_000
+main_image_bytes_max = 60_000_000
+total_app_images_bytes_max = 250_000_000
+
+[budgets.fetch]
+idle_pss_kib_max = 25_000
+two_browser_pss_kib_max = 80_000
+image_bytes_max = 150_000_000
+
+[pending]
+# Measure at G0 completion / G2 / G5, then replace with absolute values.
+sidecar_idle_pss_kib = "pending"

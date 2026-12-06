@@ -2,11 +2,10 @@
 
 All font files in this directory are licensed under the **SIL Open Font License 1.1**
 (OFL-1.1). The full license text is in [`OFL.txt`](./OFL.txt) in this directory.
-Fonts are served same-origin from `/fonts/...` by `Plug.Static`
-(`HiraethWeb.static_paths/0` already declares `fonts`); no remote font hosts are
-referenced anywhere in the codebase.
+Fonts are served same-origin from `/fonts/...` by `hiraeth serve`; no remote
+font hosts are referenced anywhere in the codebase.
 
-Consumed by `assets/css/app.css` via `@font-face` rules and the
+Consumed by `assets/css/hiraeth.css` via `@font-face` rules and the
 `--sb-serif` / `--sb-sans` CSS tokens.
 
 All files below were downloaded on 2026-08-05 from npm registry tarballs

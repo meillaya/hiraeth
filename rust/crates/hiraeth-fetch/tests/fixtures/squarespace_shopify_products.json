@@ -1,0 +1,26 @@
+{
+  "products": [
+    {
+      "id": 9001,
+      "handle": "charco-shopify-fixture",
+      "title": "Charco Shopify Fixture",
+      "vendor": "Charco Press",
+      "product_type": "Book",
+      "body_html": "<p><strong>By Jane Doe</strong><br><strong>Translated by Ana Silva</strong></p><p>Publication Date: March 12, 2024</p><p>Paperback: 9781917260282</p>",
+      "published_at": "2024-03-12T00:00:00-04:00",
+      "tags": ["author-jane-doe"],
+      "variants": [{ "id": 1, "title": "Paperback", "sku": "9781917260282" }],
+      "images": [{ "src": "https://cdn.shopify.com/charco-fixture.jpg" }]
+    },
+    {
+      "id": 9002,
+      "handle": "charco-gift-card",
+      "title": "Gift Card",
+      "vendor": "Charco Press",
+      "product_type": "Gift Card",
+      "body_html": "",
+      "variants": [{ "id": 2, "title": "", "sku": "" }],
+      "images": []
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "collection": {
+    "items": [
+      {
+        "id": "mcnally-one",
+        "title": "A McNally Fixture",
+        "fullUrl": "https://www.mcnallyeditions.com/books/a-mcnally-fixture",
+        "body": "<p>A slim novel of fixtures.</p>",
+        "customContent": {
+          "isbn": "9781946022806",
+          "author": "Alice Author",
+          "format": "hardcover",
+          "publishedOn": "2024-05-01"
+        },
+        "assets": [
+          {
+            "mediaType": "image/jpeg",
+            "absoluteUrl": "https://images.squarespace-cdn.com/content/v1/mcnally/fixture.jpg"
+          }
+        ],
+        "tags": ["Fiction"],
+        "categories": ["All", "Print"]
+      }
+    ]
+  }
+}

@@ -1,138 +1,131 @@
 # Hiraeth
 
-A Phoenix LiveView and Ash catalog of independent publisher books. Imports are provenance-aware, and missing data stays visible instead of being filled in.
+A catalogue of books from independent literary presses. The application is a
+pure-Rust runtime: one SQLite database, one web/API process, one worker, and a
+private fetch service. Imports stay provenance-aware, and missing data stays
+visible instead of being filled in.
 
-Live: <https://hiraeth.up.railway.app>. Staging: <https://web-staging-935d.up.railway.app>.
+Live: <https://hiraeth.up.railway.app>
 
-[![Hiraeth home page](docs/screenshots/hiraeth-home.png)](https://hiraeth.up.railway.app)
+## Architecture
 
-| Browse the catalog | Book detail |
-| --- | --- |
-| [![Browse page](docs/screenshots/hiraeth-browse.png)](https://hiraeth.up.railway.app/browse) | [![Book detail page](docs/screenshots/hiraeth-book.png)](https://hiraeth.up.railway.app/books/deep-vellum-carcasse) |
+| Piece | Crate / path | Role |
+|---|---|---|
+| Store | `rust/crates/hiraeth-store` | normalized SQLite schema, corpus importer, covers, jobs |
+| Domain/ingest | `rust/crates/hiraeth-ingest` | manifests, validation, diffs, snapshots, provider runs, admin/review, provenance |
+| Renderer | `rust/crates/hiraeth-render` | server-side HTML for the public catalogue and admin |
+| Server | `rust/crates/hiraeth-server` | axum: pages, `/api/v1`, `/admin`, `/ops`, `/covers/cache`, export/publish |
+| CLI | `rust/crates/hiraeth-cli` | `hiraeth`: import, ingest, worker, serve, export, covers, audit |
+| Fetch | `rust/crates/hiraeth-fetch`, `hiraeth-fetchd` | private HMAC fetch/scrape service; Obscura for stealth providers |
+| Covers | `rust/crates/hiraeth-covers` | cover policy, cache, 200/400/800 WebP+JPEG variants, R2 |
+| Migration | `rust/crates/hiraeth-migrate` | one-shot Postgres→SQLite cutover with verification |
 
-| Publishers | Press dossier |
-| --- | --- |
-| [![Publishers page](docs/screenshots/hiraeth-publishers.png)](https://hiraeth.up.railway.app/publishers) | [![Coffee House Press page](docs/screenshots/hiraeth-press.png)](https://hiraeth.up.railway.app/publishers/coffee-house-press) |
+Non-Rust paths are deliberate: governed publisher data (`priv/catalog_sources`),
+cached static assets/fonts (`priv/static`), browser CSS/JS (`assets/`), the
+design specification (`design/`), and measurement evidence (`bench/`).
 
-| Collections | Collection shelf |
-| --- | --- |
-| [![Collections page](docs/screenshots/hiraeth-collections.png)](https://hiraeth.up.railway.app/series) | [![Dalkey Archive Essentials collection](docs/screenshots/hiraeth-collection.png)](https://hiraeth.up.railway.app/series/dalkey-archive-essentials) |
-
-| Contributors | Search |
-| --- | --- |
-| [![Contributors page](docs/screenshots/hiraeth-contributors.png)](https://hiraeth.up.railway.app/contributors) | [![Search page](docs/screenshots/hiraeth-search.png)](https://hiraeth.up.railway.app/search?q=the) |
-
-## Catalog
-
-Public routes are `/browse`, `/search`, `/publishers`, `/series`, `/contributors`, and `/books/:slug`, with generated `/sitemap.xml` and `/robots.txt`. Home, book, publisher, press, collection, and contributor pages are server-rendered with ETS caching and ETag/304 handling; browse and search stay LiveView for interaction.
-
-Public pages and `/api/v1` read `catalog_public_works`, one derived row per work rebuilt by `Hiraeth.Oban.PublicProjectionWorker` after imports and cover changes. Covers are served same-origin from `/covers/cache/...` with 200/400/800px WebP and JPEG variants behind `srcset`; unsafe or missing covers fall back to a typographic cover.
-
-## Run locally
-
-Local dev runs the nix-profile toolchain on PATH (mix, Elixir/OTP, Node, Python/`uv`) with a standalone PostgreSQL 16 on `127.0.0.1:54320`. Add the postgres binaries once:
+## Build
 
 ```sh
-nix profile add nixpkgs#postgresql_16
+cd rust
+export CARGO_HOME="$PWD/../tmp/cargo_home"   # if the default Cargo home is read-only
+cargo build --release
 ```
 
-Start or stop the database. The first start initializes `tmp/pgdata` and creates the `hiraeth_dev` and `hiraeth_test` databases:
+Binaries: `rust/target/release/hiraeth`, `hiraeth-fetchd`,
+`hiraeth-migrate`.
+
+## Data
 
 ```sh
-bash scripts/dev/ensure_postgres.sh start
-bash scripts/dev/ensure_postgres.sh status
-bash scripts/dev/ensure_postgres.sh stop
+# Deterministic governed corpus
+rust/target/release/hiraeth import \
+  --dir priv/catalog_sources/real_publishers \
+  --db tmp/hiraeth.db --reset
+
+# Or migrate the legacy Postgres catalogue, preserving UUIDs and order
+rust/target/release/hiraeth-migrate \
+  --postgres-url postgres://postgres:postgres@127.0.0.1:54320/hiraeth_dev \
+  --db tmp/hiraeth.db --report tmp/migrate-report.json
+
+rust/target/release/hiraeth stats --db tmp/hiraeth.db
 ```
 
-Then run the app:
+## Run
 
 ```sh
-mix deps.get
-mix ash.migrate
-MIX_ENV=test mix ash.migrate
-mix run priv/repo/seeds.exs
-mix phx.server
+rust/target/release/hiraeth serve \
+  --db tmp/hiraeth.db --site artifacts/qa/rust/export-g6 --port 4000
+
+rust/target/release/hiraeth worker --db tmp/hiraeth.db
 ```
 
-It seeds 9,415 source records. Open <http://localhost:4000>. Data lives in the gitignored `tmp/pgdata` in the checkout and logs in `tmp/postgres.log`; `HIRAETH_PGDATA` and `HIRAETH_PGLOG` move them. Readiness is probed with `pg_isready -h localhost -p 54320 -U postgres`. The devenv files stay in the repo as dormant groundwork and local development does not invoke them.
+`hiraeth serve` provides the public pages, `/api/v1`, BasicAuth `/admin` and
+`/ops`, and the cover proxy. `hiraeth worker` claims canonical jobs, enqueues
+due provider runs, and runs bounded cover/export work.
 
-`HIRAETH_SERVICE_ROLE` splits the processes: `web` (`PHX_SERVER=true`) serves HTTP only, `worker` (`PHX_SERVER=false`) owns Oban, migrations, and the boot cover backfill, and `all` is for local and test. `/ops` is a BasicAuth read-only health page when `HIRAETH_OPS_USERNAME` and `HIRAETH_OPS_PASSWORD` are set. `/admin` is a BasicAuth candidate console when `HIRAETH_ADMIN_USERNAME` and `HIRAETH_ADMIN_PASSWORD` are set; it feeds the apply phase and does not write catalog rows.
-
-## Commands
-
-Blocking preflight for every change, from compile with warnings-as-errors through the fast test lane:
+The private fetch service:
 
 ```sh
-mix gate
-mix test.fast
+FETCHD_TOKEN=... \
+FETCHD_MANIFESTS_DIR=priv/catalog_sources/provider_manifests \
+OBSCURA_BIN=/usr/local/bin/obscura \
+rust/target/release/hiraeth-fetchd
 ```
 
-Full assurance, kept out of the fast loop:
+## Export and publish
 
 ```sh
-mix test.full
-mix ci
-HIRAETH_ALLOW_DEV_DB_RESET=1 make verify
+rust/target/release/hiraeth export-site \
+  --db tmp/hiraeth.db --out artifacts/qa/rust/export-g6 \
+  --base-url https://hiraeth.up.railway.app
+
+rust/target/release/hiraeth publish-plan \
+  --previous site-manifest.json --current export-g6/site-manifest.json
+
+rust/target/release/hiraeth publish-r2 --dir artifacts/qa/rust/export-g6 --prefix site
 ```
 
-`make verify` drops and reseeds the development database. It refuses to run without `HIRAETH_ALLOW_DEV_DB_RESET=1` or against a `DATABASE_URL` that is not localhost.
+The export is complete for the public route set (7,583 pages), carries hashed
+assets and a SHA-256 manifest, and shortens over-long filesystem segments with
+matching `_redirects` entries. Contributor detail pages stay on the dynamic
+origin while remaining in the sitemap.
 
-Ingestion, covers, and the public read model:
+## Verification
 
 ```sh
-mix hiraeth.providers.backfill
-mix hiraeth.ingest --provider deep_vellum_official_store --dry-run --json
-mix hiraeth.ingest --provider deep_vellum_official_store --wait
-mix hiraeth.catalog.refresh --all --dry-run --json
-mix hiraeth.catalog.refresh --provider astra_house_official_store --apply --json
-mix hiraeth.covers.sync --all --missing --json
-mix hiraeth.covers.audit --json
-mix hiraeth.cache_covers
-mix hiraeth.public_projection.rebuild --json
-mix hiraeth.real_catalog.sync --check
-mix hiraeth.audit_provenance --seed
-mix hiraeth.real_catalog.source_artifacts
-mix hiraeth.real_catalog.coverage_report
+cd rust
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
 ```
 
-`mix hiraeth.catalog.refresh` fetches current records from the provider script or sidecar profile, merges them additively, regenerates the authority and coverage evidence, imports, and caches covers. `mix hiraeth.covers.sync` fills missing originals and thumbnails from the recorded official cover URLs. Scheduled ingestion runs on its own per-provider cadence behind `HIRAETH_SCHEDULED_INGEST`.
-
-Sidecar and ingestion drills:
+QA parity harness (Python tooling; not a runtime dependency):
 
 ```sh
-bash scripts/catalog/sync_sidecar_manifests.sh
-cd sidecar && uv run --extra dev pytest -q
-bash scripts/qa/ingestion/production_ingestion_drill.sh
-bash scripts/qa/ingestion/production_ingestion_adversarial.sh
+python3 scripts/qa/rust/check_parity.py
+python3 scripts/qa/rust/check_api.py
 ```
 
-## API
+Measured evidence, methods, and budgets are in `bench/EVIDENCE.md`,
+`bench/budgets.toml`, and `rust/SCHEMA.md`. Current gates: 12/12 HTML parity
+routes, 17/17 API contract checks, 7,565/7,565 migrated book payloads exact,
+1.62 s export, 39,976,960 B SQLite, 12/12 safe cover/read tests.
 
-```sh
-curl -s 'http://localhost:4000/api/v1/books?q=deep%20vellum&page_size=2'
-curl -s 'http://localhost:4000/api/v1/publishers/deep-vellum'
-curl -s 'http://localhost:4000/api/v1/openapi.json'
-```
+## Deployment
 
-Pages and responses serialize the same `Hiraeth.Catalog.PublicProjection` structs. Reference: [docs/api/v1.md](docs/api/v1.md). Schema: `GET /api/v1/openapi.json`.
+`Dockerfile` builds the release image. Railway runs `web` (`hiraeth serve`),
+`worker` (`hiraeth worker`), and `fetchd` (`hiraeth-fetchd`) services against a
+persistent SQLite volume. Required environment:
 
-## Deploy
+- `HIRAETH_DB_PATH` — SQLite file on the persistent volume.
+- `HIRAETH_BASE_URL` — canonical origin for sitemap/robots.
+- `HIRAETH_ADMIN_USERNAME` / `HIRAETH_ADMIN_PASSWORD` — admin console.
+- `HIRAETH_OPS_USERNAME` / `HIRAETH_OPS_PASSWORD` — ops/audit.
+- `FETCHD_URL` / `FETCHD_TOKEN` — worker → fetchd HMAC.
+- `FETCHD_MANIFESTS_DIR`, `OBSCURA_BIN` — fetchd.
+- `R2_ENDPOINT`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`,
+  `R2_REGION` — optional durable cover/static publish store.
 
-Railway runs four services. `web` builds from the root `Dockerfile` and serves the browser UI and `/api/v1`. `worker` builds from the same file with `HIRAETH_SERVICE_ROLE=worker` and `PHX_SERVER=false`. `sidecar` builds from `sidecar/Dockerfile` and stays on private networking. PostgreSQL is managed by Railway, and `railway.json` plus `sidecar/railway.json` pin the healthcheck and restart policy. The release image has no Mix, so migrations run through the release runner:
-
-```sh
-railway ssh --service worker --environment production -- \
-  /app/bin/hiraeth eval 'Hiraeth.Release.migrate\(\)'
-```
-
-Update `PHX_HOST` on `web` before a deploy that changes the public domain: it drives the canonical URL and the LiveView origin check, and a stale value rejects the WebSocket upgrade.
-
-Covers use Cloudflare R2 when `HIRAETH_COVER_STORE=s3`, configured with `R2_ENDPOINT`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and optionally `R2_REGION`. The web service proxies `/covers/cache/...` misses from R2 and the worker renders and uploads the variants. Run `mix hiraeth.covers.upload` once when switching an existing disk cache to R2. Thumbnails and responsive variants need ImageMagick. Both services share `SCRAPLING_SIDECAR_TOKEN`.
-
-Refresh the README images after a visible change:
-
-```sh
-node scripts/qa/live_screenshots.mjs https://hiraeth.up.railway.app
-```
-
-The script writes the screenshots and `docs/screenshots/routes.json`. Repository cleanup is allowlist-only and must not delete or regenerate `priv/static/covers/cache/*`; run cache-writing checks through `scripts/qa/cover_cache_sandbox.sh`. See [docs/covers.md](docs/covers.md) for the cover pipeline.
+No Elixir, Python, Node, Postgres, Oban, LiveView, or ImageMagick runtime
+remains in the production path.

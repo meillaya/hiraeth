@@ -1,0 +1,25 @@
+[
+  {
+    "id": 501,
+    "name": "The Woo Fixture",
+    "permalink": "https://fixture.example/product/the-woo-fixture",
+    "sku": "9780306406157",
+    "description": "<p>A collected poetry collection. Translated by Ana Silva.</p>",
+    "short_description": "<p>Poems for fixtures.</p>",
+    "date_created": "2022-05-01T10:00:00",
+    "categories": [{ "name": "Paperback" }],
+    "tags": [{ "name": "Jane Doe" }, { "name": "Ana Silva" }, { "name": "Poetry" }],
+    "meta_data": [{ "key": "publication_date", "value": "2024-02-29" }],
+    "images": [{ "src": "https://fixture.example/covers/woo.jpg" }]
+  },
+  {
+    "id": 502,
+    "name": "Fixture Subscription",
+    "permalink": "https://fixture.example/product/subscription",
+    "sku": "",
+    "description": "",
+    "short_description": "",
+    "tags": [],
+    "images": []
+  }
+]

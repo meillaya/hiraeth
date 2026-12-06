@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **The runtime is pure Rust.** `hiraeth` (axum + SQLite) owns the public pages, `/api/v1`, admin/ops, covers, export, and publish; `hiraeth worker` owns canonical jobs and provider scheduling; `hiraeth-fetchd` replaces the Python sidecar with manifest-driven adapters, HMAC-authenticated HTTP, SSRF policy, and Obscura for the two stealth providers. There is no Elixir, Phoenix, Ash, Python, Postgres, Oban, LiveView, Node, or ImageMagick runtime.
+- Public delivery is static-first: `hiraeth export-site` renders 7,583 pages in 1.7 s with a SHA-256 manifest and dictionary-compacted `catalog.json`; `publish-r2` uploads only changed objects. Contributor detail pages stay on the dynamic origin while remaining in the sitemap.
+- SQLite is the canonical store: 8 KiB pages, `STRICT` tables, UUIDv5 ids, zstd-compressed cold data, and no duplicated public payload table. The Postgres→SQLite migration preserves PostgreSQL UUIDs, contributor order, and all 7,565 public payloads exactly; the migrated file is 39,976,960 B.
+- Covers use a Rust pipeline: newest-print policy, content-addressed cache, 200/400/800 WebP+JPEG variants, local/R2 stores, bounded work queues, and an auth-gated purge route.
+- Ingestion is manifest-driven and review-first: provider sync, HMAC fetchd calls, snapshots, validation findings, staged candidates, explicit approve/reject/ignore/override/tombstone actions, append-only ledger/audit/provenance, and a lease-based worker.
+- Governance is unchanged: official-source allowlists, publisher provenance, cover policy, takedown handling, missing-field visibility, and no fabricated metadata.
+
+### Removed
+
+- The Elixir/Phoenix/Ash application (`lib/`, `test/`, `config/`, Mix tooling), the Python/FastAPI/Scrapling sidecar, Postgres migrations, Oban jobs, LiveView, the LiveView client bundle, ImageMagick, devenv/flake tooling, and `docs/`.
+
+### Added
+
+- `hiraeth-migrate`, `hiraeth-fetchd`, `hiraeth-covers`, `hiraeth-ingest`, and `hiraeth-render` crates; `bench/EVIDENCE.md` records the migration, export, API/DOM parity, fetchd canary, and byte/memory measurements.
+
 ### Added
 
 - Responsive public covers: cache writes generate 200/400/800px WebP and JPEG variants with content-hashed filenames, public reads carry them through the typed `Cover` projection, and cards/shelves/heroes render `<picture>` + `srcset`. Variants are served `immutable`, uploaded/downloaded through R2, and backfilled by `CoverVariantBackfillWorker` or `mix hiraeth.covers.sync --variants`.

@@ -1,0 +1,19 @@
+[package]
+name = "hiraeth-covers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+rusty-s3 = { workspace = true, features = ["xml"] }
+serde.workspace = true
+sha2.workspace = true
+time.workspace = true
+ureq.workspace = true
+url = "2.5"
+webp = "0.3.1"
+
+[dev-dependencies]
+tempfile = "3"

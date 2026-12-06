@@ -12,13 +12,37 @@
   var books = null;
   var loading = null;
 
+  function decodeCatalog(data) {
+    if (!data || !Array.isArray(data.books)) return [];
+    if (data.books.length === 0 || !Array.isArray(data.books[0])) return data.books;
+    var authors = data.authors || [];
+    var publishers = data.publishers || [];
+    var series = data.series || [];
+    var formats = data.formats || [];
+    return data.books.map(function (row) {
+      var publisher = row[3] == null ? null : publishers[row[3]];
+      return {
+        s: row[0],
+        t: row[1],
+        a: row[2] == null ? null : authors[row[2]],
+        p: publisher ? publisher[0] : null,
+        ps: publisher ? publisher[1] : null,
+        y: row[4],
+        i: row[5],
+        c: (row[6] || []).map(function (index) { return series[index]; }),
+        f: (row[7] || []).map(function (index) { return formats[index]; }),
+        co: row[8]
+      };
+    });
+  }
+
   function loadIndex() {
     if (books) return Promise.resolve(books);
     if (loading) return loading;
     loading = fetch("/catalog.json")
       .then(function (response) { return response.json(); })
       .then(function (data) {
-        books = data.books;
+        books = decodeCatalog(data);
         return books;
       });
     return loading;
@@ -90,8 +114,8 @@
     return haystack.indexOf(needle) !== -1;
   }
 
-  function filterBooks(state) {
-    return books.filter(function (book) {
+  function filterBooks(list, state) {
+    return list.filter(function (book) {
       if (state.press && book.ps !== state.press) return false;
       if (state.format && (book.f || []).indexOf(state.format) === -1) return false;
       if (state.series && (book.c || []).indexOf(state.series) === -1) return false;
@@ -131,7 +155,7 @@
   }
 
   function renderBrowse(container, state) {
-    var results = sortBooks(filterBooks(state), state.sort);
+    var results = sortBooks(filterBooks(books, state), state.sort);
     var page = Math.min(state.page, Math.max(Math.ceil(results.length / PAGE_SIZE), 1));
     var slice = results.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
 
@@ -208,7 +232,7 @@
     if (!body || !input) return;
 
     function draw() {
-      var results = filterBooks({ q: input.value });
+      var results = filterBooks(books, { q: input.value });
       body.innerHTML = results.slice(0, 100).map(card).join("");
       var empty = document.getElementById("search-empty");
       if (empty) empty.hidden = results.length !== 0;
@@ -224,4 +248,12 @@
     initBrowse();
     initSearch();
   });
+
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = {
+      decodeCatalog: decodeCatalog,
+      filterBooks: filterBooks,
+      sortBooks: sortBooks
+    };
+  }
 })();

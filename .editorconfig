@@ -1,8 +1,7 @@
-# EditorConfig: cross-language hygiene for the Hiraeth monorepo.
+# EditorConfig: cross-language hygiene for the Hiraeth workspace.
 # https://editorconfig.org
 root = true
 
-# Base: 2-space indentation for the majority of the codebase.
 [*]
 charset = utf-8
 end_of_line = lf
@@ -11,22 +10,18 @@ trim_trailing_whitespace = true
 indent_style = space
 indent_size = 2
 
-# Elixir / HEEx templates: 2-space (Phoenix convention).
-[*.{ex,exs,heex}]
-indent_size = 2
+# Rust: 4-space (rustfmt default).
+[*.rs]
+indent_size = 4
 
 # Shell and JavaScript modules: 2-space.
-[*.{sh,mjs}]
+[*.{sh,mjs,js}]
 indent_size = 2
 
-# YAML: 2-space.
-[*.{yml,yaml}]
+# YAML / JSON / TOML: 2-space.
+[*.{yml,yaml,json,toml}]
 indent_size = 2
 
-# JSON: 2-space.
-[*.json]
-indent_size = 2
-
-# Python: 4-space per PEP 8.
+# Python QA harnesses: 4-space per PEP 8.
 [*.py]
 indent_size = 4

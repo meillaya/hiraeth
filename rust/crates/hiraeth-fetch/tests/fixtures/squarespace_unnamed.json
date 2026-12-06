@@ -1,0 +1,23 @@
+{
+  "items": [
+    {
+      "id": "unnamed-flat",
+      "title": "Flat Unnamed",
+      "fullUrl": "",
+      "body": "",
+      "customContent": {
+        "author": "Flat Author",
+        "isbn": "9781737531616",
+        "format": "paperback",
+        "publishedOn": "2023-09-12"
+      },
+      "assets": [
+        {
+          "mediaType": "image/png",
+          "assetUrl": "https://images.squarespace-cdn.com/content/v1/unnamed/flat.png"
+        }
+      ],
+      "tags": ["Poetry"]
+    }
+  ]
+}

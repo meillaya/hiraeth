@@ -1,12 +1,4 @@
-.env
-.env.*
-.git
-_build
-deps
-tmp
 artifacts
-.venv
-.pytest_cache
-__pycache__
-node_modules
-priv/static/covers/cache
+tmp
+rust/target
+design

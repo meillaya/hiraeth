@@ -1,30 +1,18 @@
-# GitHub language statistics: count hand-written app code; exclude governed
-# data corpora, generated snapshots, lockfiles, and vendored JS.
+# GitHub language statistics: count hand-written Rust; exclude governed data,
+# snapshots, lockfiles, design references, and measurement notes.
 #
-# linguist semantics (github-linguist/linguist docs/overrides.md):
-# linguist-vendored / linguist-generated / linguist-documentation EXCLUDE a file
-# from stats; linguist-language only re-classifies and does NOT re-include.
+# linguist-vendored / linguist-generated / linguist-documentation exclude a
+# file from stats; linguist-language only reclassifies.
 
-# Vendored third-party JS
-assets/vendor/*.js linguist-vendored
-
-# Governed provider corpus, manifests, schema, and reports (data evidence)
+# Governed provider corpus, manifests, schema, and source evidence (data)
 priv/catalog_sources/**/*.json linguist-generated
-
-# Ash generator resource snapshots (generated)
 priv/resource_snapshots/**/*.json linguist-generated
 
-# Test fixture data
-test/fixtures/**/*.json linguist-generated
-test/support/fixtures/**/*.json linguist-generated
+# Generated lockfile
+rust/Cargo.lock linguist-generated
 
-# Generated lockfiles
-mix.lock linguist-generated
-sidecar/uv.lock linguist-generated
-
-# Deterministic classification for Phoenix templates
-*.heex linguist-language=HTML
-
-# Hiraeth design references: static prototypes, the formal spec, and its
-# document-only CSS. Not application source; exclude from language statistics.
+# Hiraeth design references: prototypes, formal spec, document-only CSS.
 design/** linguist-documentation
+
+# Measurement ledger and budgets are documentation, not runtime source.
+bench/** linguist-documentation

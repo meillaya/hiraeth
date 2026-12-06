@@ -1,93 +1,67 @@
 SHELL := /usr/bin/env bash
 .SHELLFLAGS := -euo pipefail -c
 
-QA_DIR := artifacts/qa
-VERIFY_SUMMARY := $(QA_DIR)/verify/summary.json
-POSTGRES_READY := scripts/dev/ensure_postgres.sh start
+CARGO_HOME ?= $(CURDIR)/tmp/cargo_home
+export CARGO_HOME
+CARGO := cargo
+DB ?= tmp/hiraeth.db
+SITE ?= artifacts/qa/rust/export-g6
+BASE_URL ?= https://hiraeth.up.railway.app
+RELEASE := rust/target/release
 
-.PHONY: verify test-fast test-full ci audit-provenance verify-summary qa-pack cleanup-policy gate plt gates\:measure db-backup db-restore-drill
+.PHONY: help build release fmt clippy test gate import providers export serve worker covers migrate clean
 
-verify: audit-provenance verify-summary qa-pack
+help:
+	@printf '%s\n' \
+	  'make build      # debug workspace build' \
+	  'make release    # release binaries (hiraeth, hiraeth-fetchd, hiraeth-migrate)' \
+	  'make gate       # fmt + clippy + workspace tests' \
+	  'make import     # import the governed corpus into $(DB)' \
+	  'make providers  # seed provider_sources from the 16 manifests' \
+	  'make export     # render the static site into $(SITE)' \
+	  'make serve      # serve $(SITE) on 127.0.0.1:4000' \
+	  'make worker     # run the canonical worker loop' \
+	  'make covers     # backfill missing cover cache entries' \
+	  'make migrate    # Postgres -> SQLite cutover (requires DATABASE_URL)' \
+	  'make clean      # remove generated local artifacts'
 
-# Fast blocking gate (Layer 0): wraps the `mix gate` alias.
-# `make gates:measure` measures the full gate baseline; pass
-# PERF_ARGS="--only fast" to measure just the fast blocking path.
-gate:
-	mix gate
+build:
+	cd rust && $(CARGO) build --workspace --locked
 
-plt:
-	mix dialyzer --plt
+release:
+	cd rust && $(CARGO) build --release --locked
 
-gates\:measure:
-	@mkdir -p $(QA_DIR)/perf
-	@bash scripts/qa/perf/measure_gates.sh $(PERF_ARGS)
+fmt:
+	cd rust && $(CARGO) fmt --check
 
-cleanup-policy:
-	@echo "Cleanup policy: never delete, clean, modify, or regenerate priv/static/covers/cache/*"
-	@bash -n scripts/qa/cover_cache_sandbox.sh
+clippy:
+	cd rust && $(CARGO) clippy --workspace --all-targets -- -D warnings
 
-# Logical backup of the devenv/local database (custom format, non-empty check).
-db-backup:
-	@bash scripts/ops/db_backup.sh
+test:
+	cd rust && $(CARGO) test --workspace --locked
 
-# Restore drill into a NEW hiraeth_restore database (never the live DB).
-db-restore-drill:
-	@bash scripts/ops/db_restore_drill.sh
+gate: fmt clippy test
 
-test-fast:
-	mix test.fast
+import:
+	$(RELEASE)/hiraeth import --dir priv/catalog_sources/real_publishers --db $(DB) --reset
 
-test-full:
-	mix test.full
+providers:
+	$(RELEASE)/hiraeth providers sync --dir priv/catalog_sources/provider_manifests --db $(DB)
 
-ci:
-	mix ci
+export:
+	$(RELEASE)/hiraeth export-site --db $(DB) --out $(SITE) --base-url $(BASE_URL)
 
-# long_copied_text is an informational audit dimension (payload strings > 280
-# chars, including legitimate official descriptions); the audit's failed?/1 gate
-# excludes it, so an empty array is not a gate invariant here and is not grepped.
-audit-provenance:
-	@mkdir -p $(QA_DIR)/provenance
-	@{ \
-		echo "metadata provenance audit"; \
-		if [ "$${HIRAETH_ALLOW_DEV_DB_RESET:-}" != "1" ]; then \
-			echo "refusing to drop and reseed the dev database; set HIRAETH_ALLOW_DEV_DB_RESET=1" >&2; \
-			exit 1; \
-		fi; \
-		case "$${DATABASE_URL:-}" in \
-			""|*@localhost*|*@127.0.0.1*) ;; \
-			*) echo "refusing destructive audit against a non-local DATABASE_URL" >&2; exit 1 ;; \
-		esac; \
-		$(POSTGRES_READY); \
-		mix ecto.drop --force || true; \
-		mix ecto.create; \
-		mix ash.migrate; \
-		mix hiraeth.audit_provenance --seed --output-dir $(QA_DIR)/provenance; \
-		test -f $(QA_DIR)/provenance/source-ledger.csv; \
-		test -f $(QA_DIR)/provenance/takedown-audit.csv; \
-		grep -q 'entity,field,value_hash,source_record_id,source_uri,provider,source_type,license_or_rights_basis,import_run_id' $(QA_DIR)/provenance/source-ledger.csv; \
-		grep -q '"missing_provenance": \[\]' $(QA_DIR)/provenance/audit-provenance.json; \
-		grep -q '"source_ledger_missing": \[\]' $(QA_DIR)/provenance/audit-provenance.json; \
-		grep -q '"invalid_public_covers": \[\]' $(QA_DIR)/provenance/audit-provenance.json; \
-		grep -q '"source_records": [1-9]' $(QA_DIR)/provenance/audit-provenance.json; \
-		echo "audit_provenance=pass"; \
-	} | tee $(QA_DIR)/provenance/audit-provenance.txt
+serve:
+	$(RELEASE)/hiraeth serve --db $(DB) --site $(SITE) --port 4000
 
-verify-summary:
-	@mkdir -p $(QA_DIR)/verify
-	@scripts/verify_summary.sh
-	@test -f $(VERIFY_SUMMARY)
-	@cat $(VERIFY_SUMMARY) | tee $(QA_DIR)/verify/verify-summary.txt
+worker:
+	$(RELEASE)/hiraeth worker --db $(DB) --manifests-dir priv/catalog_sources/provider_manifests
 
-qa-pack:
-	@mkdir -p $(QA_DIR)
-	@{ \
-		echo "qa pack summary"; \
-		find $(QA_DIR) -type f ! -name 'qa-pack.tar.gz' | sort > $(QA_DIR)/qa-pack-manifest.txt; \
-		tar -czf $(QA_DIR)/qa-pack.tar.gz -T $(QA_DIR)/qa-pack-manifest.txt README.md; \
-		test -f $(QA_DIR)/qa-pack.tar.gz; \
-		test -s $(QA_DIR)/qa-pack.tar.gz; \
-		cat $(QA_DIR)/qa-pack-manifest.txt; \
-		echo "qa_pack_tarball=$(QA_DIR)/qa-pack.tar.gz"; \
-		echo "qa_pack=pass"; \
-	} | tee $(QA_DIR)/qa-pack.txt
+covers:
+	$(RELEASE)/hiraeth covers sync --missing --db $(DB)
+
+migrate:
+	$(RELEASE)/hiraeth-migrate --postgres-url "$${DATABASE_URL:?set DATABASE_URL}" --db $(DB)
+
+clean:
+	rm -rf tmp/*.db tmp/*.db-wal tmp/*.db-shm

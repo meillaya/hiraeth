@@ -1,51 +1,30 @@
-# OMX/OMO runtime and planning artifacts
-.omo/
-.omx/
-
-# Local code intelligence and debug journals
-.codegraph/
-.debug-journal.md
-
-# Generated QA artifacts
+# Generated QA/measurement artifacts
 artifacts/
 
-# Elixir/Phoenix build artifacts
-/_build/
-/deps/
-/.elixir_ls/
-/cover/
-/priv/static/assets/
-/priv/static/cache_manifest.json
+# Rust build output
+/rust/target/
+
+# Local runtime state and databases
+/tmp/
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# Cover cache is a bounded local working set; the durable origin is R2.
 /priv/static/covers/cache/*
 !/priv/static/covers/cache/.gitkeep
-/priv/source_snapshots/source-snapshots/
-/priv/plts/
-/priv/repo/structure.sql
 
-# Node assets if Phoenix generator creates asset tooling
-/assets/node_modules/
-/assets/npm-debug.log*
-
-# Local environment
+# Local environment and secrets
 .env
 .env.*
 !.env.example
-/.devenv/
-.DS_Store
 
-# Logs, crash dumps, and temp files
-/log/
-/tmp/
-*.log
-erl_crash.dump
-*.pyc
+# Editor/tool caches
+.DS_Store
 __pycache__/
+*.pyc
 .pytest_cache/
 .venv/
-*.egg-info/
-
-# Local editor/cache files
-/.cache/
-/.direnv/
-/.envrc
 node_modules/
+/.cache/

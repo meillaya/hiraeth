@@ -1,0 +1,16 @@
+{
+  "collection": {
+    "items": [
+      {
+        "id": "tilted-print",
+        "title": "Cathedrals (paperback)",
+        "fullUrl": "/bookstore/cathedrals-paperback",
+        "excerpt": "<h3>Claudia Piñeiro</h3>",
+        "categories": ["Print"],
+        "structuredContent": {
+          "variants": [{ "sku": "9781917260282" }]
+        }
+      }
+    ]
+  }
+}
