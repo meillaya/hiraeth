@@ -392,11 +392,18 @@ budgets are met or pending measurement.
 | Static-first | public pages served from `/data/site`; home/book 0.11 s over the public edge, API 0.16 s |
 | Ingestion | `ingest.fetch` jobs staged Seagull 851, NYRB 720, Wakefield 106; quarantine findings retained for review |
 | R2 | publish dry-run with production R2 credentials: 7,609 presigned objects in 55 ms |
-| Unified image | 150,228,685 B; two services 300,457,370 B (budget renegotiated to 320 MB) |
+| Export | production DB: 7,624 pages / 86,950,584 B; boot export 9.0 s; atomic refresh every 900 s |
+| Unified image | 150,228,685 B; two services 300,457,370 B (budgets renegotiated to 160 MB main / 320 MB total) |
+| Live ingestion | fetchd staged providers immediately after provider seeding; quarantine findings remain reviewable |
 
 First boot migrated the production catalogue and seeded all 16 provider
 sources; the worker immediately fetched through the private fetchd service.
-The 7-day soak started 2026-12-06T05:29Z and runs until 2026-12-13T05:29Z.
+The 7-day soak started 2026-12-06T05:46:58Z (final deploy) and runs until
+2026-12-13T05:46:58Z; it probes `/health`, `/ready`, home, browse, a book,
+the 24-item API, and the sitemap every 10 s and writes JSONL to its volume.
 Postgres is stopped but retained with its volume for the rollback window.
 Cloudflare/R2 static delivery still requires a Cloudflare API token/public
-bucket hostname; the app-served static tree is the current origin.
+bucket hostname; the app origin serves the exact same static tree first and
+falls back to dynamic rendering. R2 upload credentials and the SigV4 publish
+path are verified, so enabling CloudFront/Cloudflare later is a DNS/rules step,
+not a code change.
