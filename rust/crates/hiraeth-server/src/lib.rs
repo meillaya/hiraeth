@@ -1229,9 +1229,19 @@ async fn ops_audit(State(state): State<AppState>, headers: HeaderMap) -> Respons
 
 /// Container-level memory facts, for right-sizing the deployment: the server
 /// process's own rollup plus the cgroup totals Railway meters.
-async fn ops_memory(State(state): State<AppState>, headers: HeaderMap) -> Response {
+async fn ops_memory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
     if let Some(response) = require_ops(&headers) {
         return response;
+    }
+    // `?sweep=1` drops the site tree's page cache synchronously, so the
+    // before/after cgroup counters below show whether eviction works on the
+    // deployed volume; it is also how the sweeper is verified.
+    if matches!(params.get("sweep").map(String::as_str), Some("1" | "true")) {
+        release_tree_cache(&state.site);
     }
     let mut rollup = serde_json::Map::new();
     if let Ok(text) = std::fs::read_to_string("/proc/self/smaps_rollup") {
@@ -1283,12 +1293,33 @@ async fn ops_memory(State(state): State<AppState>, headers: HeaderMap) -> Respon
     json_response(
         StatusCode::OK,
         json!({
+            "sweep_requested": matches!(params.get("sweep").map(String::as_str), Some("1" | "true")),
+            "sweep_seconds": std::env::var("HIRAETH_PAGE_CACHE_SWEEP_SECONDS").ok(),
+            "site_bytes": tree_bytes(&state.site),
+            "db_bytes": std::fs::metadata(&state.db_path).ok().map(|meta| meta.len()),
             "smaps_rollup_kib": rollup,
             "cgroup": { "memory_current_bytes": current, "memory_stat_bytes": stat },
             "site_mounts": mounts,
             "site_index_fadvise": fadvise,
         }),
     )
+}
+
+fn tree_bytes(dir: &FsPath) -> u64 {
+    let mut total = 0;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                total += tree_bytes(&entry.path());
+            } else if let Ok(meta) = entry.metadata() {
+                total += meta.len();
+            }
+        }
+    }
+    total
 }
 
 async fn admin(State(state): State<AppState>, headers: HeaderMap) -> Response {
