@@ -81,8 +81,9 @@ node scripts/qa/rust/browser_qa.js --base-url http://127.0.0.1:4000
   newest displayable trade cover (paperback, hardcover, or ebook; print wins
   only on the same date), newest audiobook/unmodelled fallback. Takedown,
   hidden, uncached, hotlinked, and rights-disallowed assets never render.
-- Public pages default to static-first delivery (`HIRAETH_STATIC_FIRST=true`);
-  the bounded dynamic renderer remains the fallback. DB reads use a small
+- Public pages are delivered by the edge release; the origin's local static
+  serving is opt-in (`HIRAETH_STATIC_FIRST=true`) and off in production. The
+  bounded dynamic renderer is the fallback. DB reads use a small
   read-only connection pool and bulk book loading, never per-book queries for a
   list or publisher page.
 - Sourced prose goes through `hiraeth-render::text::plain`; never emit raw
@@ -126,5 +127,5 @@ the container.
 Required env: `HIRAETH_DB_PATH`, `HIRAETH_BASE_URL`, admin/ops BasicAuth
 credentials, `FETCHD_URL`/`FETCHD_TOKEN`, `FETCHD_MANIFESTS_DIR`, `OBSCURA_BIN`,
 and `R2_*` storage credentials (the bucket is the static site). `/ready`
-requires the database and reports fetchd/auth/manifest checks; in `r2` mode the
-static tree is remote and does not gate readiness.
+requires the database; in `r2` mode the static tree is remote and does not gate
+readiness, and the response reports only status/db.

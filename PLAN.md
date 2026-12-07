@@ -386,7 +386,7 @@ writes; Postgres reverses the cutover.
 | 0 — baseline | done | §1 audit (measured memory, publish, DB, build, topology) |
 | 1 — versioned releases | **done** | release `0ae4f98c…`: 7,652 files, 7,650 blobs uploaded, 2 blobs deduplicated, manifest + pointer written; first publish 129.9 s (export 7.0 s, upload 115.6 s); `edge-rollback` re-pointed with 0 uploads; 3 Rust tests + 14 Worker tests; Worker CI job |
 | 2 — streaming export | next | the disk export still writes ~126 MB in the origin; its page cache spikes until the next stamp-skip restart |
-| 3 — edge cache/lockdown | partial | origin gate live: direct origin 403, `/ready` 200, edge 200; per-release 304s and `_redirects`; asset hashing and the public-API edge cache are pending |
+| 3 — edge cache/lockdown | **done (lockdown + audit hardening)** | origin 403 direct, `/ready` 200, edge 200; open-proxy/secret rotation, fail-closed gate, static-path guard, redirect/404/405 hardening; asset hashing and the public-API edge cache are pending |
 | 4 — repo/build | pending | cargo-chef, separate fetchd image, server module split, Worker CI deploy |
 | 5 — DB roles | research complete, implementation gated | Litestream 0.5.19 → R2; phase-1 gate is `journal_mode=DELETE` before serving a follow replica |
 | 6 — observability | pending | OTel/metrics, container budget in CI, alerts |
@@ -403,3 +403,39 @@ Not yet exercised: a hard kill in the middle of a publish (the pointer-last
 design and the Worker's no-pointer fallback cover it, but the drill remains)
 and a diff publish against a changed release (the rollback path uploaded zero
 blobs; the diff set is unit-tested).
+
+## Security hardening (audit 2026-12-07)
+
+An independent audit (Kernel Engineer) reviewed the edge and origin. Fixed and
+deployed in `3c0dfee`:
+
+- **CRITICAL — open proxy / secret exfiltration.** The proxy built its target
+  with `new URL(path, ORIGIN)`; a path starting `//` became protocol-relative
+  and the request, including the `x-hiraeth-edge` secret, went to that host.
+  The proxy now pins the resolved origin, rejects protocol-relative paths,
+  strips inbound `x-hiraeth-edge`/`Forwarded`/`X-Forwarded-*`, and has a fetch
+  timeout. The secret was rotated with a previous-secret overlap and the
+  previous value was removed after the Worker update.
+- **HIGH — fail-open origin gate.** With `static_mode=r2` and no secret the
+  gate now fails closed (503) instead of exposing the origin; `/health` and
+  `/ready` remain available for the platform. `/ready` no longer reports
+  configuration booleans.
+- **HIGH — latent absolute-path read in `static_first`.** It now rejects
+  decoded absolute and backslash paths and canonicalizes the resolved file
+  against the site root; `static_first` is opt-in (default false, image
+  default false).
+- **MEDIUM — response hardening.** Redirects carry security/cache headers and
+  preserve 307/308; proxied 404/5xx are `no-store`; static non-GET/HEAD is 405;
+  `If-None-Match` handles lists and `*`.
+- **MEDIUM — release identity.** The release id includes the content type, so a
+  type-only change is published.
+- **MEDIUM — legacy writer retired.** `publish-r2` now errors and points at
+  `edge-publish`; it wrote dead objects under the old in-place layout.
+
+Remaining audit items, staged: rate limiting/WAF on `/admin`/`/ops`/`/api`;
+purge-on-publish (or cache tags) plus content-hashed assets; make the boot
+stamp reflect published content so a DB change before a restart is not
+skipped; blob/manifest retention/GC; manifest compaction and a CPU budget for
+the 1.5 MiB manifest; edge caching for public `/api/v1` GETs; Cloudflare
+Access for admin/ops; strip the remaining response headers as defense in
+depth.

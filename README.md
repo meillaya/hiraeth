@@ -143,8 +143,8 @@ runtime. Required environment:
 - `HIRAETH_SITE` — staging path for the export (`/data/site` in the image).
 - `HIRAETH_STATIC_MODE` — `local` (serve the export from the volume) or `r2`
   (publish it to the edge bucket and delete it; production).
-- `HIRAETH_STATIC_FIRST` — serve a local export first (default true; `false`
-  in `r2` mode, where the origin renders only dynamic pages).
+- `HIRAETH_STATIC_FIRST` — opt-in local export serving (default false; the
+  edge serves the release, the origin renders dynamic pages only).
 - `HIRAETH_READ_CONNECTIONS` — read-only SQLite pool size (default 4).
 - `HIRAETH_ADMIN_USERNAME` / `HIRAETH_ADMIN_PASSWORD` — admin console.
 - `HIRAETH_OPS_USERNAME` / `HIRAETH_OPS_PASSWORD` — ops/audit.
