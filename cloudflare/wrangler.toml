@@ -1,0 +1,14 @@
+name = "hiraeth-site"
+main = "worker.mjs"
+compatibility_date = "2026-12-01"
+
+# The release layout lives under the `site/` prefix of the covers bucket.
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "hiraeth-covers"
+
+[vars]
+ORIGIN_URL = "https://hiraeth.up.railway.app"
+
+# EDGE_SECRET is a Worker secret (wrangler secret put EDGE_SECRET), not a var.
+# It is sent as x-hiraeth-edge so the origin rejects direct traffic.

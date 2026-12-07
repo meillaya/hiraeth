@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+hiraeth-edge = { path = "../hiraeth-edge" }
 hiraeth-fetch = { path = "../hiraeth-fetch" }
 hiraeth-ingest = { path = "../hiraeth-ingest" }
 hiraeth-store = { path = "../hiraeth-store" }

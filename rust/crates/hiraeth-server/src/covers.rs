@@ -890,6 +890,7 @@ mod tests {
             cache: Arc::new(Mutex::new(ResponseCache::new(8))),
             static_first: false,
             static_cache: Arc::new(Mutex::new(crate::StaticResponseCache::new())),
+            edge_secret: None,
             base_url: "https://hiraeth.test".to_string(),
         }
     }

@@ -1,0 +1,191 @@
+import assert from "node:assert/strict";
+import { beforeEach, test } from "node:test";
+
+import worker, { resetCache } from "./worker.mjs";
+
+const encoder = new TextEncoder();
+const sha = (digit) => digit.repeat(64);
+
+function objects() {
+	const files = [
+		{ path: "index.html", sha256: sha("1"), bytes: 5, content_type: "text/html; charset=utf-8" },
+		{ path: "books/x/index.html", sha256: sha("2"), bytes: 5, content_type: "text/html; charset=utf-8" },
+		{ path: "assets/css/app.css", sha256: sha("3"), bytes: 5, content_type: "text/css; charset=utf-8" },
+		{ path: "404/index.html", sha256: sha("4"), bytes: 5, content_type: "text/html; charset=utf-8" },
+		{
+			path: "contributors-role-author/index.html",
+			sha256: sha("5"),
+			bytes: 5,
+			content_type: "text/html; charset=utf-8",
+		},
+		{ path: "_redirects", sha256: sha("6"), bytes: 5, content_type: "application/octet-stream" },
+	];
+	return {
+		"site/current.json": JSON.stringify({ release: "r1", manifest: "manifests/r1.json", created: 1 }),
+		"site/manifests/r1.json": JSON.stringify({ release: "r1", created: 1, files }),
+		[`site/blobs/${sha("1")}`]: "<h1>home</h1>",
+		[`site/blobs/${sha("2")}`]: "<h1>book</h1>",
+		[`site/blobs/${sha("3")}`]: "body{color:red}",
+		[`site/blobs/${sha("4")}`]: "<h1>404</h1>",
+		[`site/blobs/${sha("5")}`]: "<h1>authors</h1>",
+		[`site/blobs/${sha("6")}`]: "/old /new 301\n/books/long /books/short/ 302\n",
+	};
+}
+
+function env(extra = {}, secret = "edge-secret") {
+	const bucket = new Map(Object.entries({ ...objects(), ...extra }));
+	return {
+		ORIGIN_URL: "https://origin.test",
+		EDGE_SECRET: secret,
+		BUCKET: {
+			async get(key) {
+				const value = bucket.get(key);
+				if (value === undefined) return null;
+				return {
+					text: async () => value,
+					body: encoder.encode(value),
+					httpEtag: `"${sha("f")}"`,
+					writeHttpMetadata() {},
+				};
+			},
+		},
+	};
+}
+
+let calls;
+beforeEach(() => {
+	resetCache();
+	calls = [];
+	globalThis.fetch = async (request) => {
+		calls.push(request);
+		return new Response(`origin:${new URL(request.url).pathname}`, {
+			status: 200,
+			headers: { "content-type": "text/plain" },
+		});
+	};
+});
+
+test("serves a page from the current release with the manifest content type", async () => {
+	const response = await worker.fetch(new Request("https://site.test/"), env());
+	assert.equal(response.status, 200);
+	assert.equal(await response.text(), "<h1>home</h1>");
+	assert.equal(response.headers.get("content-type"), "text/html; charset=utf-8");
+	assert.equal(response.headers.get("etag"), `"${sha("1")}"`);
+	assert.match(response.headers.get("cache-control"), /max-age=60/);
+	assert.match(response.headers.get("content-security-policy"), /default-src 'self'/);
+});
+
+test("resolves directory URLs with and without a trailing slash", async () => {
+	for (const path of ["/books/x", "/books/x/"]) {
+		const response = await worker.fetch(new Request(`https://site.test${path}`), env());
+		assert.equal(response.status, 200, path);
+		assert.equal(await response.text(), "<h1>book</h1>", path);
+	}
+});
+
+test("serves assets with a longer cache lifetime", async () => {
+	const response = await worker.fetch(new Request("https://site.test/assets/css/app.css"), env());
+	assert.equal(response.status, 200);
+	assert.equal(await response.text(), "body{color:red}");
+	assert.equal(response.headers.get("content-type"), "text/css; charset=utf-8");
+	assert.match(response.headers.get("cache-control"), /max-age=300/);
+});
+
+test("applies _redirects from the release", async () => {
+	const response = await worker.fetch(new Request("https://site.test/old"), env());
+	assert.equal(response.status, 301);
+	assert.equal(response.headers.get("location"), "https://site.test/new");
+
+	const temporary = await worker.fetch(new Request("https://site.test/books/long"), env());
+	assert.equal(temporary.status, 302);
+	assert.equal(temporary.headers.get("location"), "https://site.test/books/short/");
+});
+
+test("serves the contributor role page from the release", async () => {
+	const response = await worker.fetch(
+		new Request("https://site.test/contributors?role=author"),
+		env(),
+	);
+	assert.equal(response.status, 200);
+	assert.equal(await response.text(), "<h1>authors</h1>");
+});
+
+test("proxies the API to the origin with the edge secret", async () => {
+	const response = await worker.fetch(
+		new Request("https://site.test/api/v1/books?page_size=1"),
+		env(),
+	);
+	assert.equal(response.status, 200);
+	assert.equal(await response.text(), "origin:/api/v1/books");
+	assert.equal(calls.length, 1);
+	assert.equal(calls[0].headers.get("x-hiraeth-edge"), "edge-secret");
+});
+
+test("falls back to the origin for a page not in the release", async () => {
+	const response = await worker.fetch(new Request("https://site.test/contributors/jane"), env());
+	assert.equal(response.status, 200);
+	assert.equal(await response.text(), "origin:/contributors/jane");
+	assert.equal(calls[0].headers.get("x-hiraeth-edge"), "edge-secret");
+});
+
+test("does not serve a blob that is not named by the manifest", async () => {
+	const extra = { [`site/blobs/${sha("9")}`]: "secret" };
+	const response = await worker.fetch(
+		new Request(`https://site.test/blobs/${sha("9")}`),
+		env(extra),
+	);
+	assert.equal(await response.text(), `origin:/blobs/${sha("9")}`);
+});
+
+test("rejects path traversal instead of resolving it", async () => {
+	const response = await worker.fetch(
+		new Request("https://site.test/%2e%2e%2f%2e%2e%2fsecret.html"),
+		env(),
+	);
+	assert.equal(response.status, 400);
+});
+
+test("returns 304 for a matching If-None-Match", async () => {
+	const response = await worker.fetch(
+		new Request("https://site.test/", { headers: { "if-none-match": `"${sha("1")}"` } }),
+		env(),
+	);
+	assert.equal(response.status, 304);
+	assert.equal(await response.text(), "");
+});
+
+test("HEAD returns headers without a body", async () => {
+	const response = await worker.fetch(
+		new Request("https://site.test/", { method: "HEAD" }),
+		env(),
+	);
+	assert.equal(response.status, 200);
+	assert.equal(await response.text(), "");
+	assert.equal(response.headers.get("etag"), `"${sha("1")}"`);
+});
+
+test("a new pointer switches to the new release", async () => {
+	const second = {
+		files: [
+			{ path: "index.html", sha256: sha("7"), bytes: 5, content_type: "text/html; charset=utf-8" },
+		],
+	};
+	const extra = {
+		"site/current.json": JSON.stringify({ release: "r2", manifest: "manifests/r2.json", created: 2 }),
+		"site/manifests/r2.json": JSON.stringify({ release: "r2", created: 2, files: second.files }),
+		[`site/blobs/${sha("7")}`]: "<h1>second</h1>",
+	};
+	const response = await worker.fetch(new Request("https://site.test/"), env(extra));
+	assert.equal(await response.text(), "<h1>second</h1>");
+});
+
+test("an instance without a pointer falls back to the origin", async () => {
+	const empty = env({ "site/current.json": undefined });
+	const response = await worker.fetch(new Request("https://site.test/"), empty);
+	assert.equal(await response.text(), "origin:/");
+});
+
+test("no edge secret means no lockdown header", async () => {
+	await worker.fetch(new Request("https://site.test/api/v1/books"), env({}, null));
+	assert.equal(calls[0].headers.get("x-hiraeth-edge"), null);
+});

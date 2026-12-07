@@ -6,6 +6,7 @@ members = [
     "crates/hiraeth-render",
     "crates/hiraeth-server",
     "crates/hiraeth-cli",
+    "crates/hiraeth-edge",
     "crates/hiraeth-fetch",
     "crates/hiraeth-fetchd",
     "crates/hiraeth-covers",

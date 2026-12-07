@@ -59,6 +59,7 @@ struct AppState {
     cache: Arc<Mutex<ResponseCache>>,
     static_first: bool,
     static_cache: Arc<Mutex<StaticResponseCache>>,
+    edge_secret: Option<String>,
     base_url: String,
 }
 
@@ -450,6 +451,10 @@ pub async fn serve(db: PathBuf, site: PathBuf, port: u16) -> Result<()> {
         static_cache: Arc::new(Mutex::new(StaticResponseCache::with_budget(
             static_cache_bytes,
         ))),
+        edge_secret: std::env::var("HIRAETH_EDGE_SECRET")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty()),
         base_url,
     };
 
@@ -511,6 +516,7 @@ pub async fn serve(db: PathBuf, site: PathBuf, port: u16) -> Result<()> {
         .fallback(get(static_file))
         .layer(middleware::from_fn_with_state(state.clone(), static_first))
         .layer(middleware::from_fn(compress_and_etag))
+        .layer(middleware::from_fn_with_state(state.clone(), edge_gate))
         .with_state(state);
 
     let host = std::env::var("HIRAETH_BIND").unwrap_or_else(|_| "127.0.0.1".to_string());
@@ -619,6 +625,32 @@ fn release_file_cache(fd: std::os::fd::RawFd) {
     unsafe {
         libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED);
     }
+}
+
+/// Only the Cloudflare edge may reach the origin (health checks excepted).
+/// Disabled when `HIRAETH_EDGE_SECRET` is unset, so local dev and staging work
+/// without a secret.
+async fn edge_gate(State(state): State<AppState>, request: Request<Body>, next: Next) -> Response {
+    let Some(secret) = state.edge_secret.as_deref() else {
+        return next.run(request).await;
+    };
+    let path = request.uri().path();
+    if path == "/health" || path == "/ready" {
+        return next.run(request).await;
+    }
+    let allowed = request
+        .headers()
+        .get("x-hiraeth-edge")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| constant_time_eq(value.as_bytes(), secret.as_bytes()));
+    if allowed {
+        return next.run(request).await;
+    }
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({"error": "this origin is only reachable through the edge"})),
+    )
+        .into_response()
 }
 
 fn static_response(

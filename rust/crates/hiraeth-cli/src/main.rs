@@ -24,6 +24,8 @@ fn main() -> Result<()> {
         Some("entrypoint") => entrypoint_command(),
         Some("export-index") => export_index_command(&args[1..]),
         Some("export-site") => export_site_command(&args[1..]),
+        Some("edge-publish") => edge_publish_command(&args[1..]),
+        Some("edge-rollback") => edge_rollback_command(&args[1..]),
         Some("publish-plan") => publish_plan_command(&args[1..]),
         Some("publish-local") => publish_local_command(&args[1..]),
         Some("publish-r2") => publish_r2_command(&args[1..]),
@@ -1151,20 +1153,83 @@ fn export_site_in_child(
     Ok(serde_json::from_str(stdout.trim()).unwrap_or(serde_json::Value::Null))
 }
 
-/// Upload an exported tree to the edge bucket (`site/` prefix). The Worker in
-/// `cloudflare/worker.mjs` serves it; the origin keeps no local copy.
-fn publish_site_r2(dir: &std::path::Path) -> Result<serde_json::Value> {
-    let endpoint =
-        std::env::var("R2_ENDPOINT").context("R2_ENDPOINT is required to publish the site")?;
-    let bucket = std::env::var("R2_BUCKET").context("R2_BUCKET is required to publish the site")?;
-    let access = std::env::var("R2_ACCESS_KEY_ID")
-        .context("R2_ACCESS_KEY_ID is required to publish the site")?;
-    let secret = std::env::var("R2_SECRET_ACCESS_KEY")
-        .context("R2_SECRET_ACCESS_KEY is required to publish the site")?;
-    let region = std::env::var("R2_REGION").unwrap_or_else(|_| "auto".to_string());
-    hiraeth_server::publish_r2_parallel(
-        dir, &endpoint, &bucket, &access, &secret, &region, "site", 24,
-    )
+/// Export and publish an edge release in a child process, so the render heap
+/// dies with it. The child prints a JSON summary; the parent only stamps the
+/// result and keeps serving.
+fn edge_publish_in_child(
+    db: &std::path::Path,
+    site: &std::path::Path,
+    base_url: &str,
+) -> Result<serde_json::Value> {
+    let exe = std::env::current_exe().context("find the hiraeth binary")?;
+    let output = std::process::Command::new(&exe)
+        .arg("edge-publish")
+        .arg("--db")
+        .arg(db)
+        .arg("--site")
+        .arg(site)
+        .arg("--base-url")
+        .arg(base_url)
+        .output()
+        .with_context(|| format!("run {} edge-publish", exe.display()))?;
+    if !output.status.success() {
+        bail!(
+            "edge-publish failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(serde_json::from_str(stdout.trim()).unwrap_or(serde_json::Value::Null))
+}
+
+/// Render the catalogue, publish an immutable release to R2, and delete the
+/// local tree. Called by the `all` process as a child and available by hand.
+fn edge_publish_command(args: &[String]) -> Result<()> {
+    let db = option(args, "--db")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_DB));
+    let site = option(args, "--site")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var("HIRAETH_SITE").ok().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("tmp/site.publish"));
+    let base_url = option(args, "--base-url")
+        .or_else(|| std::env::var("HIRAETH_BASE_URL").ok())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "https://hiraeth.meillaya.com".to_string());
+    let started = Instant::now();
+    let exported =
+        hiraeth_server::export_site(&db, &site, &base_url).context("export the static site")?;
+    let release = hiraeth_edge::release_from_dir(&site).context("build the edge release")?;
+    let config = hiraeth_edge::Config::from_env()?;
+    let published =
+        hiraeth_edge::publish(&release, &site, &config).context("publish the edge release")?;
+    if !flag(args, "--keep-site") {
+        let _ = std::fs::remove_dir_all(&site);
+    }
+    println!(
+        "{}",
+        serde_json::to_string(&json!({
+            "export": exported,
+            "release": release.release,
+            "files": release.files.len(),
+            "published": published,
+            "elapsed_ms": started.elapsed().as_millis(),
+        }))?
+    );
+    Ok(())
+}
+
+fn edge_rollback_command(args: &[String]) -> Result<()> {
+    let release =
+        option(args, "--release").context("edge-rollback needs the release id: --release <id>")?;
+    let config = hiraeth_edge::Config::from_env()?;
+    let summary = hiraeth_edge::rollback(&config, &release)?;
+    println!(
+        "{}",
+        serde_json::to_string(&json!({"rolled_back": release, "summary": summary}))?
+    );
+    Ok(())
 }
 
 /// Single-process production mode: export the static tree, run the canonical
@@ -1212,21 +1277,16 @@ fn all_command(args: &[String]) -> Result<()> {
                     }))?
                 );
             } else {
-                let staging = PathBuf::from(format!("{}.publish", site.display()));
-                let summary = export_site_in_child(&db, &staging, &base_url)
-                    .context("export the static site for the edge")?;
-                // A failed publish must not take the site down: the edge
-                // Worker falls back to this origin's dynamic renderer.
-                let published = publish_site_r2(&staging);
-                let _ = std::fs::remove_dir_all(&staging);
-                // Static delivery is the edge's job now; drop the local tree
-                // so its page cache is not charged to this container.
+                // Render + publish in a child. The release is content
+                // addressed and the pointer flips only after every blob and
+                // the manifest are in R2, so a failure keeps the previous
+                // release serving (the Worker falls back to this origin only
+                // for a miss).
+                let published = edge_publish_in_child(&db, &site, &base_url);
                 let _ = std::fs::remove_dir_all(&site);
                 match published {
-                    Ok(published) => {
-                        if published["failed"].as_u64().unwrap_or(0) == 0 {
-                            let _ = std::fs::write(&stamp_path, &stamp);
-                        }
+                    Ok(summary) => {
+                        let _ = std::fs::write(&stamp_path, &stamp);
                         println!(
                             "{}",
                             serde_json::to_string(&json!({
@@ -1234,7 +1294,6 @@ fn all_command(args: &[String]) -> Result<()> {
                                 "site": site.display().to_string(),
                                 "elapsed_ms": started.elapsed().as_millis(),
                                 "summary": summary,
-                                "published": published,
                             }))?
                         );
                     }
@@ -1351,41 +1410,23 @@ fn spawn_export_refresh(
                 continue;
             }
             if publish {
-                let staging = PathBuf::from(format!("{}.publish", site.display()));
                 let stamp_path = PathBuf::from(format!("{}.publish.stamp", site.display()));
                 let stamp_value = site_publish_stamp(&db, &base_url);
                 let started = std::time::Instant::now();
-                match export_site_in_child(&db, &staging, &base_url) {
-                    Ok(summary) => match publish_site_r2(&staging) {
-                        Ok(published) => {
-                            let _ = std::fs::remove_dir_all(&staging);
-                            if published["failed"].as_u64().unwrap_or(0) == 0 {
-                                let _ = std::fs::write(&stamp_path, &stamp_value);
-                            }
-                            last_stamp = stamp;
-                            println!(
-                                "{}",
-                                serde_json::to_string(&json!({
-                                    "event": "export.publish",
-                                    "elapsed_ms": started.elapsed().as_millis(),
-                                    "summary": summary,
-                                    "published": published,
-                                }))
-                                .unwrap_or_default()
-                            );
-                        }
-                        Err(error) => {
-                            let _ = std::fs::remove_dir_all(&staging);
-                            eprintln!(
-                                "{}",
-                                serde_json::to_string(&json!({
-                                    "event": "export.publish.error",
-                                    "error": error.to_string(),
-                                }))
-                                .unwrap_or_default()
-                            );
-                        }
-                    },
+                match edge_publish_in_child(&db, &site, &base_url) {
+                    Ok(summary) => {
+                        let _ = std::fs::write(&stamp_path, &stamp_value);
+                        last_stamp = stamp;
+                        println!(
+                            "{}",
+                            serde_json::to_string(&json!({
+                                "event": "export.publish",
+                                "elapsed_ms": started.elapsed().as_millis(),
+                                "summary": summary,
+                            }))
+                            .unwrap_or_default()
+                        );
+                    }
                     Err(error) => {
                         eprintln!(
                             "{}",
@@ -1825,6 +1866,8 @@ fn usage() {
            hiraeth publish-plan --previous <manifest> --current <manifest>\n\
            hiraeth publish-local --dir <site> --target <live-dir>\n\
            hiraeth publish-r2 --dir <site> [--prefix site] [--dry-run]\n\
+           hiraeth edge-publish [--db <path>] [--site <dir>] [--base-url <url>] [--keep-site]\n\
+           hiraeth edge-rollback --release <id>\n\
            hiraeth r2-create-bucket\n\
            hiraeth job-enqueue --kind <kind> [--payload <json>] [--db <sqlite-file>]\n\
            hiraeth job-run-once [--db <sqlite-file>]\n\

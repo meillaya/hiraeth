@@ -1,16 +1,20 @@
-// Hiraeth edge: serve the static export from R2, proxy the dynamic origin.
+// Hiraeth edge: serve immutable, content-addressed static releases from R2.
 //
-// The Railway origin owns the database, the API, admin/ops, covers, and the
-// dynamic contributor pages. Everything the export renders (pages, assets,
-// JSON, sitemap, redirects) is read from the hiraeth-covers bucket under the
-// `site/` prefix, so the origin never has to keep a 100 MB static tree (and
-// its page cache) in the container that Railway meters.
+//   site/current.json            the only mutable object (release pointer)
+//   site/manifests/<release>.json  path -> sha256/bytes/content-type
+//   site/blobs/<sha256>          immutable bytes shared across releases
 //
-// Bindings: BUCKET -> the R2 bucket that `hiraeth publish-r2` writes (prefix
-// `site`). Route: the site's hostname.
+// A publish uploads blobs, writes the manifest, then flips the pointer. The
+// Worker resolves a request through the current manifest, so a request can
+// never observe a mixture of two releases. A miss goes to the Railway origin,
+// which renders dynamic contributor pages and returns real 404s.
+//
+// Bindings: BUCKET -> the R2 bucket; vars: ORIGIN_URL, optional EDGE_SECRET
+// (added as x-hiraeth-edge on origin requests, for origin lockdown).
 
 const ORIGIN = "https://hiraeth.up.railway.app";
 const PREFIX = "site";
+const POINTER_TTL_MS = 30_000;
 const PROXY_PREFIXES = ["/api/", "/admin", "/ops", "/covers/", "/health", "/ready"];
 
 const SECURITY_HEADERS = {
@@ -21,7 +25,7 @@ const SECURITY_HEADERS = {
 	"referrer-policy": "strict-origin-when-cross-origin",
 };
 
-const TYPES = {
+const CONTENT_TYPES = {
 	html: "text/html; charset=utf-8",
 	css: "text/css; charset=utf-8",
 	js: "text/javascript; charset=utf-8",
@@ -44,77 +48,177 @@ const TYPES = {
 	webmanifest: "application/manifest+json",
 };
 
-let redirectsPromise;
+// Module cache: the pointer is re-read at most every 30 s; manifests and
+// redirects are immutable per release, so they are cached by release id.
+let state = { release: null, files: null, redirects: null, checkedAt: 0 };
+const releases = new Map();
+
+export function resetCache() {
+	state = { release: null, files: null, redirects: null, checkedAt: 0 };
+	releases.clear();
+}
 
 function isProxied(path) {
 	return PROXY_PREFIXES.some((prefix) => path === prefix || path.startsWith(prefix));
 }
 
-async function redirects(env) {
-	redirectsPromise ??= (async () => {
-		const object = await env.BUCKET.get(`${PREFIX}/_redirects`);
-		const map = new Map();
-		if (!object) return map;
-		const text = await object.text();
-		for (const line of text.split("\n")) {
-			const [from, to, code] = line.trim().split(/\s+/);
-			if (from?.startsWith("/") && to?.startsWith("/")) {
-				map.set(from, { to, code: code === "301" ? 301 : 302 });
-				map.set(from.replace(/\/+$/, ""), { to, code: code === "301" ? 301 : 302 });
-			}
-		}
-		return map;
-	})();
-	return redirectsPromise;
+async function readJson(object) {
+	if (!object) return null;
+	try {
+		return JSON.parse(await object.text());
+	} catch {
+		return null;
+	}
 }
 
-function candidateKeys(path, role) {
-	const clean = path.replace(/\/+$/, "");
-	if (clean === "") return [`${PREFIX}/index.html`];
-	const keys = [];
-	if (path === "/contributors" && (role === "author" || role === "translator")) {
-		keys.push(`${PREFIX}/contributors-role-${role}/index.html`);
+function parseRedirects(text) {
+	const map = new Map();
+	for (const line of text.split("\n")) {
+		const [from, to, code] = line.trim().split(/\s+/);
+		if (!from?.startsWith("/") || !to?.startsWith("/")) continue;
+		const value = { to, code: code === "301" ? 301 : 302 };
+		map.set(from, value);
+		map.set(from.replace(/\/+$/, ""), value);
 	}
-	if (/\.[a-z0-9]+$/i.test(clean)) keys.push(`${PREFIX}${clean}`);
-	else keys.push(`${PREFIX}${clean}/index.html`, `${PREFIX}${clean}`, `${PREFIX}${clean}.html`);
-	return keys;
+	return map;
+}
+
+async function loadRelease(env) {
+	const now = Date.now();
+	if (state.files && now - state.checkedAt < POINTER_TTL_MS) return state;
+	state.checkedAt = now;
+	const pointer = await readJson(await env.BUCKET.get(`${PREFIX}/current.json`));
+	if (!pointer?.manifest) {
+		state = { release: null, files: null, redirects: null, checkedAt: now };
+		return state;
+	}
+	let entry = releases.get(pointer.release);
+	if (!entry) {
+		const manifest = await readJson(await env.BUCKET.get(`${PREFIX}/${pointer.manifest}`));
+		if (!manifest?.files) {
+			state = { release: pointer.release, files: null, redirects: null, checkedAt: now };
+			return state;
+		}
+		const files = new Map();
+		for (const file of manifest.files) files.set(file.path, file);
+		let redirects = new Map();
+		const redirectFile = files.get("_redirects");
+		if (redirectFile) {
+			const object = await env.BUCKET.get(`${PREFIX}/blobs/${redirectFile.sha256}`);
+			if (object) redirects = parseRedirects(await object.text());
+		}
+		entry = { files, redirects };
+		releases.set(pointer.release, entry);
+		if (releases.size > 4) releases.delete(releases.keys().next().value);
+	}
+	state = { release: pointer.release, files: entry.files, redirects: entry.redirects, checkedAt: now };
+	return state;
+}
+
+function normalizePath(raw) {
+	let path;
+	try {
+		path = decodeURIComponent(raw);
+	} catch {
+		return null;
+	}
+	if (path.includes("\0") || path.includes("\\")) return null;
+	path = path.replace(/\/{2,}/g, "/");
+	if (path.split("/").some((segment) => segment === "..")) return null;
+	return path;
+}
+
+function candidates(path, role) {
+	const clean = path.replace(/\/+$/, "") || "/";
+	if (clean === "/") return ["index.html"];
+	if (clean === "/404") return ["404/index.html"];
+	const list = [];
+	if (clean === "/contributors" && (role === "author" || role === "translator")) {
+		list.push(`contributors-role-${role}/index.html`);
+	}
+	if (/\.[a-z0-9]+$/i.test(clean)) {
+		list.push(clean.slice(1));
+	} else {
+		const base = clean.slice(1);
+		list.push(`${base}/index.html`, base, `${base}.html`);
+	}
+	return list.filter((candidate) => candidate !== "_redirects");
 }
 
 function contentType(path) {
 	const extension = path.split(".").pop()?.toLowerCase();
-	return TYPES[extension] ?? "application/octet-stream";
+	return CONTENT_TYPES[extension] ?? "application/octet-stream";
 }
 
-async function origin(request, path, search) {
-	const target = new URL(path + search, ORIGIN);
-	return fetch(new Request(target, request));
+function cacheControl(path) {
+	return /\.(css|js|mjs|woff2?|ttf|otf|png|jpe?g|webp|avif|gif|svg|ico)$/i.test(path)
+		? "public, max-age=300, stale-while-revalidate=600"
+		: "public, max-age=60, stale-while-revalidate=300";
+}
+
+async function proxy(request, env) {
+	const url = new URL(request.url);
+	const target = new URL(url.pathname + url.search, env.ORIGIN_URL || ORIGIN);
+	const headers = new Headers(request.headers);
+	headers.delete("host");
+	if (env.EDGE_SECRET) headers.set("x-hiraeth-edge", env.EDGE_SECRET);
+	const init = { method: request.method, headers, redirect: "manual" };
+	if (request.method !== "GET" && request.method !== "HEAD") init.body = request.body;
+	return fetch(new Request(target, init));
+}
+
+function plain(status, message) {
+	return new Response(message, {
+		status,
+		headers: { ...SECURITY_HEADERS, "content-type": "text/plain; charset=utf-8" },
+	});
 }
 
 export default {
 	async fetch(request, env) {
 		const url = new URL(request.url);
-		const path = decodeURIComponent(url.pathname);
+		const rawPath = url.pathname;
 
-		if (isProxied(path)) return origin(request, path, url.search);
+		if (isProxied(rawPath)) {
+			try {
+				return await proxy(request, env);
+			} catch {
+				return plain(502, "origin unavailable");
+			}
+		}
 
-		const rule = (await redirects(env)).get(path) ?? (await redirects(env)).get(path.replace(/\/+$/, ""));
+		const path = normalizePath(rawPath);
+		if (path === null) return plain(400, "bad path");
+
+		const release = await loadRelease(env);
+		if (!release.files) return proxy(request, env);
+
+		const rule =
+			release.redirects.get(path) ?? release.redirects.get(path.replace(/\/+$/, ""));
 		if (rule) return Response.redirect(new URL(rule.to, url.origin).toString(), rule.code);
 
-		for (const key of candidateKeys(path, url.searchParams.get("role"))) {
-			const object = await env.BUCKET.get(key);
+		for (const candidate of candidates(path, url.searchParams.get("role"))) {
+			const file = release.files.get(candidate);
+			if (!file) continue;
+			const object = await env.BUCKET.get(`${PREFIX}/blobs/${file.sha256}`);
 			if (!object) continue;
 			const headers = new Headers(SECURITY_HEADERS);
-			object.writeHttpMetadata(headers);
-			if (!headers.has("content-type")) headers.set("content-type", contentType(key));
-			headers.set("etag", object.httpEtag);
-			headers.set("cache-control", "public, max-age=60, stale-while-revalidate=300");
+			headers.set("content-type", file.content_type || contentType(candidate));
+			headers.set("etag", `"${file.sha256}"`);
+			headers.set("cache-control", cacheControl(candidate));
 			headers.set("vary", "Accept-Encoding");
+			const ifNoneMatch = request.headers.get("if-none-match");
+			if (ifNoneMatch && ifNoneMatch.replace(/^W\//, "") === `"${file.sha256}"`) {
+				return new Response(null, { status: 304, headers });
+			}
 			const body = request.method === "HEAD" ? null : object.body;
 			return new Response(body, { status: 200, headers });
 		}
 
-		// Nothing in the export: dynamic origin (contributor detail pages, a
-		// page the last export missed, or a real 404).
-		return origin(request, path, url.search);
+		try {
+			return await proxy(request, env);
+		} catch {
+			return plain(502, "origin unavailable");
+		}
 	},
 };

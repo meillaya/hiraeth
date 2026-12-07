@@ -10,6 +10,7 @@ on:
       - "bench/**"
       - "scripts/**"
       - "Dockerfile"
+      - "cloudflare/**"
       - ".github/workflows/rust.yml"
   pull_request:
     paths:
@@ -19,6 +20,7 @@ on:
       - "bench/**"
       - "scripts/**"
       - "Dockerfile"
+      - "cloudflare/**"
       - ".github/workflows/rust.yml"
   workflow_dispatch:
 
@@ -111,3 +113,13 @@ jobs:
             --previous /tmp/site/site-manifest.json \
             --current /tmp/site/site-manifest.json > /tmp/plan.json
           jq -e '.added == 0 and .changed == 0 and .deleted == 0' /tmp/plan.json
+
+  edge:
+    name: Edge Worker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node --test cloudflare/worker.test.mjs

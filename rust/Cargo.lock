@@ -480,6 +480,7 @@ name = "hiraeth-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "hiraeth-edge",
  "hiraeth-fetch",
  "hiraeth-ingest",
  "hiraeth-server",
@@ -504,6 +505,19 @@ dependencies = [
  "ureq",
  "url",
  "webp",
+]
+
+[[package]]
+name = "hiraeth-edge"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rusty-s3",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "ureq",
 ]
 
 [[package]]

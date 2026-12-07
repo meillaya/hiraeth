@@ -1,0 +1,360 @@
+# Hiraeth Re-architecture Plan
+
+Status: active. Owner: Full-Stack Engineer. Started 2026-12-07.
+Scope: delivery, publishing, runtime roles, build, security, observability.
+Out of scope: the domain model, the renderer, the SQLite schema, the public
+URL contract (`/api/v1`), and the governance rules in `AGENTS.md`.
+
+This is a durable plan, not a wish list: every stage has an exit criterion, a
+measurement that proves it, and a rollback. Decisions are recorded as ADRs;
+superseded decisions stay in the file.
+
+---
+
+## 1. Executive summary
+
+The domain implementation is good: pure Rust, server-rendered HTML, a strict
+SQLite schema, provenance-aware ingestion, a tested API contract, and a strong
+measurement culture. The delivery topology is the problem: one Railway service
+(`hiraeth all`) owns the database volume, exports the static site, runs the
+worker, and serves the public origin. That forced the static export into the
+same container whose memory Railway meters, made publishing a boot-time,
+non-atomic, 7,652-object upload, and left the origin publicly reachable.
+
+The target is a static edge (Cloudflare Worker + R2) serving immutable,
+content-addressed releases through an atomic pointer; the origin serves only
+dynamic pages, the API, admin/ops and covers; publishing is a diff, not a
+full upload; and the origin is reachable only through the edge. The database
+remains SQLite. Role separation beyond that (writer vs read-only API) is a
+later stage gated on a measured decision, not assumed.
+
+Current measured state (2026-12-07, production):
+
+| Fact | Value | Evidence |
+|---|---|---|
+| Web memory (cgroup) | 77 MB steady; was 345 MB avg / 538 MB peak | `railway metrics`, `/ops/memory.json` |
+| Process PSS | 16.6 MB (7 MB binary/libs, 9 MB heap) | `/ops/memory.json` |
+| SQLite page cache | 61 MB (database is 61 MB) | cgroup `memory.stat file` |
+| Static tree in origin | 0 MB (edge serves it) | `site_bytes` |
+| Edge objects | 7,652 uploaded, 0 failed, 64 s | `startup.publish` logs |
+| Boot to ready | ~71 s (export 5.9 s + publish 64 s) | logs |
+| Database | 61 MB, WAL; biggest tables `source_records` 21.6 MB, `cover_assets` 10.8 MB, `texts` 3.8 MB | local `prod-migrated.db` (52 MB snapshot) |
+| Build | one image, no cargo cache, Obscura 64 MB in the web image | `Dockerfile` |
+| Worker | reads `site/<path>` directly, no manifest/pointer, 60 s cache for everything, hardcoded origin, no tests | `cloudflare/worker.mjs` |
+
+Failure modes that motivated this plan:
+
+1. **Publishing is not atomic.** `publish_r2_parallel` overwrites `site/<path>`
+   in place; a failed publish leaves a mixture of old and new pages, and the
+   Worker has no release notion.
+2. **Every publish uploads everything.** The boot path reads
+   `site-manifest.json` and PUTs all 7,652 objects; unchanged pages are
+   re-uploaded. `publish-plan` exists but is unused in production.
+3. **The export writes a ~126 MB tree in the metered container.** Deleting it
+   does not release the page cache on this runtime (`fadvise` is a no-op,
+   `memory.reclaim` is read-only), so a publish spikes to ~190 MB until the
+   next restart.
+4. **The origin is public.** `https://hiraeth.up.railway.app` serves dynamic
+   pages and the API directly; admin/ops are guarded only by BasicAuth.
+5. **Observability is ad hoc.** `/ops/memory.json` was added during an
+   incident; there is no metrics pipeline, no container-level budget in CI,
+   and no Worker tests.
+6. **The single image bundles the fetch/scrape dependency (Obscura, 64 MB)**
+   with the web image and rebuilds all Rust dependencies on every deploy.
+
+What is good and stays: the domain and schema, the renderer, the
+`/api/v1` contract and harnesses, the provenance/governance model, the
+static-first instinct, the evidence/budget culture, and the Rust-only runtime.
+
+---
+
+## 2. Principles and constraints
+
+**Constraints (verified, not assumed).**
+- Railway volumes attach to one service; the SQLite writer must own the
+  volume. Multi-role separation needs database replication or a network DB
+  (Stage 5 decision).
+- Railway meters the container cgroup, including page cache. The runtime does
+  not honour `fadvise(DONTNEED)` on the volume and `/sys/fs/cgroup` is
+  read-only (`EROFS` for `memory.reclaim`). Treat container memory as the
+  budget, never process RSS.
+- Cloudflare: Worker `hiraeth-site` on `hiraeth.meillaya.com`, R2 bucket
+  `hiraeth-covers`, token in the team secret. Access API is reachable but no
+  Access applications exist yet.
+- The public origin is `hiraeth.up.railway.app`; the canonical site is
+  `hiraeth.meillaya.com`.
+
+**Principles.**
+1. The origin never renders or stores static releases for delivery.
+2. A release is immutable, content-addressed, and activated by one pointer
+   write. Rollback is a pointer write.
+3. Only changed content is transferred. The manifest is the source of truth.
+4. Every request path has one owner; the Worker owns static, the origin owns
+   dynamic, admin, covers and the API.
+5. The origin is not publicly routable; health/readiness are the only
+   unauthenticated direct routes.
+6. Every stage ships with tests and a measured exit criterion; if a criterion
+   fails, roll back and record it.
+
+---
+
+## 3. Target architecture
+
+```
+                       hiraeth.meillaya.com
+                                |
+                     Cloudflare Worker (edge)
+             /                       |                      \
+   static release lookup      origin proxy (§3.3)      cache (HTML/API)
+             |                       |
+   R2 bucket hiraeth-covers          |  https://hiraeth.up.railway.app
+   site/current.json  ---------------+  (reachable only with x-hiraeth-edge)
+   site/manifests/<release>.json
+   site/blobs/<sha256>                Railway origin (single volume)
+                                      hiraeth all: SQLite writer, worker,
+                                      dynamic pages, /api/v1, admin/ops,
+                                      cover proxy. No static tree.
+```
+
+### 3.1 R2 layout (content-addressed releases)
+
+```
+site/current.json                  {"release","manifest","created"}   (mutable)
+site/manifests/<release>.json      {"release","created","files":[{path,sha256,bytes,content_type}]}
+site/blobs/<sha256>                immutable bytes, shared across releases
+```
+
+- `release` = SHA-256 over the sorted `path\0sha256\n` list; deterministic.
+- A publish uploads missing blobs, then the manifest, then the pointer. The
+  pointer is the only mutable object; `current.json` is written last.
+- Rollback: write the previous release's pointer; keep at least the previous
+  two manifests.
+- A blob is unchanged across releases → no transfer on the next publish.
+
+### 3.2 Worker resolution
+
+1. Read `site/current.json` (module cache, re-checked at most every 30 s).
+2. Read the manifest for that release (cache per release; manifests are
+   immutable).
+3. Map the request path to a logical file with the same rules the exporter
+   uses (`/` → `index.html`; no extension → `<path>/index.html`; retained
+   `.html` files; `/contributors?role=` special case).
+4. Parse `_redirects` from the release (cached per release) and return 301/302.
+5. `GET site/blobs/<sha256>` and serve with the manifest's content type,
+   `etag="sha256"`, security headers, and cache policy:
+   - HTML/JSON/XML/TXT: `public, max-age=60, stale-while-revalidate=300`
+   - assets (`/assets/`, `/images/`, `/fonts/`, favicon): same until asset
+     hashing lands (Stage 3), then immutable.
+6. Miss → proxy to the origin (dynamic contributor pages, a page newer than
+   the last publish, a real 404).
+
+### 3.3 Origin proxy and lockdown
+
+- Worker proxies `/api/`, `/admin`, `/ops`, `/covers/`, `/health`, `/ready`.
+- Worker adds `x-hiraeth-edge: <secret>`; the origin rejects every other
+  direct request with 403, except `/health` and `/ready` (Railway health
+  check). Secret is a Worker secret binding and `HIRAETH_EDGE_SECRET` on the
+  origin; no secret in the repo.
+- Admin/ops remain BasicAuth in the origin; Cloudflare Access in front of them
+  is Stage 3 (requires a Zero Trust org and an IdP decision).
+
+### 3.4 Data and roles
+
+- Stage 1–4 keep the single `hiraeth all` writer, because the volume is
+  single-attach. The export is removed from the serving path by Stage 2
+  (streaming sink), so the single process no longer pays a 126 MB page cache.
+- Stage 5 decides the DB split with evidence: Litestream 0.5 + read restores,
+  LiteFS, libSQL/Turso embedded replicas, or Postgres. The decision criteria
+  are replica freshness, failure semantics, cost and the effort to port
+  `rusqlite`. No split is attempted before that decision.
+
+---
+
+## 4. Decisions (ADRs)
+
+**D1 — Keep SQLite as the canonical store.** It is fast, simple, portable and
+fits the single-node catalogue; the old Postgres/Elixir stack is gone for good
+reasons. Reopen only if Stage 5 proves SQLite cannot decouple roles at an
+acceptable cost.
+
+**D2 — Static delivery belongs to the edge.** Cloudflare Worker + R2; the
+origin never serves the release. Rationale: measured page-cache accounting,
+latency, and availability. Alternative (serve from the origin) rejected.
+
+**D3 — Content-addressed, versioned releases with one atomic pointer.**
+Rationale: atomicity, rollback, dedupe, no mixed versions. Alternatives
+(in-place overwrite; per-release directories with server-side copies)
+rejected for correctness/cost. Consequence: the Worker reads one small
+manifest per release (≈1 MB) on cold start; acceptable, cacheable.
+
+**D4 — Streaming export; no static tree on the metered volume.** The exporter
+writes into an `ExportSink`; the R2 sink uploads blobs as pages are rendered.
+The disk sink remains for local QA and the existing CI corpus gate. This
+removes the 126 MB write and its page cache.
+
+**D5 — Origin is private.** `x-hiraeth-edge` header plus no direct routes;
+health/ready exempt. Consequence: the old Railway URL stops serving public
+pages; canonical links and redirects point to `hiraeth.meillaya.com`.
+
+**D6 — Public GETs may be cached at the edge.** Only `/api/v1/` GETs with 200
+and no `Set-Cookie`; metadata endpoints not cached. This cuts origin DB reads
+and CPU after the cache warms.
+
+**D7 — Build per role, with caching.** `cargo-chef`/sccache, a separate fetchd
+image (Obscura), pinned and checksummed downloads, distroless runtime. The
+single-image compromise was a Railway limitation, not a design goal.
+
+**D8 — Measure the container.** Add OTel/metrics and a CI budget that checks
+the container cgroup (page cache included), not just process RSS.
+
+**D9 — Worker is source code.** `wrangler.toml`, Node tests, CI job, staged
+deploy. No more ad-hoc script deployments as the only record.
+
+---
+
+## 5. Staged execution
+
+Each stage is a vertical slice: code, tests, staging verification, production
+deploy, measurement, rollback note. A stage is complete only when its
+acceptance commands pass in production.
+
+### Stage 0 — Baseline and guardrails (partial: done)
+- Record baseline metrics, budgets, current topology in this file.
+- Add a `container-memory` note to `bench/budgets.toml` and a CI check later.
+- Exit: this audit is reproducible (commands below).
+
+### Stage 1 — Versioned, content-addressed releases (this change)
+Deliverables:
+- `hiraeth-server::edge`: release manifest model, deterministic release id,
+  disk-tree publisher with parallel blob upload, retry, dedupe against the
+  current manifest, manifest upload, atomic pointer write; rollback command.
+- CLI: `hiraeth edge-publish --db <db> --base-url <url>` (export to a staging
+  tree, publish, delete) and `all` uses it in `HIRAETH_STATIC_MODE=r2`.
+- Worker: pointer/manifest/blob resolution, `_redirects`, 304s, security
+  headers; origin fallback preserved; `EDGE_SECRET` support (Stage 3 use).
+- Tests: Rust unit tests for release id/diff/manifest; `node --test`
+  `cloudflare/worker.test.mjs` with a fake bucket; CI job.
+- Acceptance:
+  - A publish with no content change uploads 0 blobs and writes 0 objects
+    (or only the no-op pointer check); time < 5 s.
+  - A publish with changes uploads only changed blobs; site is byte-identical
+    to the export for 20 sampled pages.
+  - Killing the publisher mid-run leaves the previous release serving.
+  - Re-pointing `current.json` to the previous release restores it in <60 s.
+  - `node --test cloudflare/worker.test.mjs` and `cargo test` pass.
+- Rollback: point `current.json` at the previous manifest; keep the old
+  `site/<path>` objects until the Worker has served the new layout for 24 h.
+
+### Stage 2 — Streaming export (D4)
+Deliverables:
+- `ExportSink` trait: `DiskSink` (current behaviour), `R2Sink` (streams
+  blobs), `MemorySink` (tests); `export_site_with` refactor; byte-identical
+  output to the disk export (same manifest minus internal fields).
+- The `r2` boot/refresh path uses `R2Sink`; no `/data/site` at all.
+- Acceptance: after a publish, the container has no `/data/site*` tree; the
+  cgroup file cache does not grow by more than 8 MB from the export; publish
+  time ≤ 90 s cold / ≤ 5 s unchanged; sampled pages byte-identical; full test
+  suite and CI corpus gate unchanged.
+- Rollback: set `HIRAETH_STATIC_MODE=r2-disk` (the Stage 1 path).
+
+### Stage 3 — Edge caching, hashed assets, origin lockdown
+- Asset hashing in the renderer (CSS/JS names carry a content hash), immutable
+  cache for hashed assets, 60 s revalidation for HTML/document JSON.
+- Worker cache for public `/api/v1/` GETs (30 s; 200 only; no auth paths).
+- `x-hiraeth-edge` on every origin proxy request; the origin 403s direct
+  non-health traffic. Cloudflare Access in front of `/admin` and `/ops` if the
+  Zero Trust org exists; otherwise BasicAuth + origin lockdown.
+- Acceptance: direct origin 403 except `/health`/`/ready`; static `Cf-Cache-
+  Status: HIT` on repeat; API p95 unchanged or better; admin 401 via edge;
+  no cache of authenticated responses; tests for each.
+- Rollback: unset `HIRAETH_EDGE_SECRET` (origin public again) and remove the
+  Worker cache rule.
+
+### Stage 4 — Repo and build hygiene
+- Worker `wrangler.toml` + CI deploy (secrets in GitHub, not repo) + tests.
+- Split images: `Dockerfile.web` (hiraeth), `Dockerfile.fetchd` (hiraeth-fetchd
+  + Obscura, checksum-verified); cargo-chef caching; build-time measurement.
+- Split `hiraeth-server` (7,270 lines) into modules: `state`, `static`,
+  `admin`, `api`, `pages`, `export`, `publish`, `covers`; feature-gate the
+  exporter/admin out of the API binary where practical.
+- Acceptance: CI builds both images in <15 min cold / <5 min warm; web image
+  contains no Obscura; `cargo test`/clippy clean; binary size budget recorded.
+
+### Stage 5 — Data role split (gated on research)
+- Decide with the research note (Litestream 0.5, LiteFS, libSQL/Turso,
+  Postgres) using: read freshness, single-writer safety, failure modes, cost,
+  porting effort, operator burden.
+- If SQLite replication wins: writer owns the volume and replicates to R2;
+  API/export restore replicas without the volume; export runs as a one-shot
+  job anywhere.
+- Acceptance: writer restart does not lose ack'd data; a reader is within the
+  agreed freshness (e.g., 60 s); export runs with no volume; failure drills
+  documented; rollback to the single-service shape.
+- If no option passes: record the decision to keep the single writer and stop
+  there; do not half-split.
+
+### Stage 6 — Observability and operations
+- OTel traces/metrics, `/metrics`, JSON logs, container memory/CPU budgets in
+  CI and alerts; deploy checklist; on-call runbook; backup/restore drills;
+  image SBOM and `cargo-deny`.
+
+---
+
+## 6. Verification matrix
+
+| Check | Command |
+|---|---|
+| Rust gate | `cd rust && cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace --locked` |
+| Export parity | CI corpus job (`corpus` in `.github/workflows/rust.yml`) |
+| Worker logic | `node --test cloudflare/worker.test.mjs` |
+| Release id determinism | `cargo test -p hiraeth-server edge::tests` |
+| Publish no-op | `hiraeth edge-publish ...` twice; second: `uploaded=0`, `elapsed_ms < 5000` |
+| Atomic switch | kill -9 during publish; GET `/` still returns the previous release |
+| Rollback | `hiraeth edge-rollback --release <old>`; GET `/` matches the old manifest |
+| Origin lockdown | `curl -i https://hiraeth.up.railway.app/` → 403; `/health` → 200; via edge → 200 |
+| Memory | `railway metrics --memory`; `/ops/memory.json` cgroup/file/anon |
+
+## 7. Risks and mitigations
+
+| Risk | Mitigation |
+|---|---|
+| Worker manifest fetch adds cold latency | module cache + 30 s pointer TTL; manifest ~1 MB; measure p50/p95 at the edge |
+| R2 consistency during pointer flip | upload blobs+manifest first, pointer last; R2 is strongly consistent for new objects |
+| Partial publish | pointer never moves unless every blob+manifest succeeds; retries; keep old release |
+| Worker bug serves wrong page | manifest-only mapping (no filesystem), path normalization tests, canary hostname before cutover |
+| Origin lockdown breaks health checks | `/health`/`/ready` exempt; staging verification; env flag to disable |
+| DB role split too expensive | Stage 5 is gated; keep single writer if no option passes |
+| Asset cache staleness | no immutable caching until hashed names exist; 60 s HTML TTL meanwhile |
+
+## 8. Rollback and cutover
+
+- Stage 1/2: pointer rollback; `HIRAETH_STATIC_MODE=local` restores the old
+  in-origin static path for one deploy (the disk exporter remains).
+- Stage 3: unset the edge secret / remove the cache rule; the Worker can be
+  reverted by uploading the previous `worker.mjs` (keep the previous script
+  version in the repo history).
+- Stage 5: keep the volume and the single-writer image until read replicas
+  have served production traffic for a week; the old service config is the
+  rollback.
+
+## 9. Open decisions
+
+1. **DB replication** (Stage 5): pending the research note. No code changes
+   until decided.
+2. **Custom domain**: the canonical site is `hiraeth.meillaya.com`; confirm
+   that the old Railway hostname should 403/redirect for public pages.
+3. **Cloudflare Access** for admin/ops: requires a Zero Trust org/IdP; if not
+   available, BasicAuth + origin lockdown is the interim.
+4. **Hashed asset names**: changes renderer output and cache headers; Stage 3
+   decision after measuring cache hit/latency.
+
+## 10. Appendix
+
+- Measurements and evidence: `bench/EVIDENCE.md`, `bench/budgets.toml`,
+  `/ops/memory.json`, Railway metrics, Cloudflare Worker dashboards.
+- Key files: `rust/crates/hiraeth-server/src/lib.rs` (`export_site` 4699,
+  `publish_r2_parallel` 6205, `publish_plan` 6039, `static_first` 529),
+  `rust/crates/hiraeth-cli/src/main.rs` (`all_command`, refresh/stamp),
+  `cloudflare/worker.mjs`, `Dockerfile`, `.github/workflows/rust.yml`.
+- Research inputs: Staff Engineer DB-replication note, Kernel Engineer edge
+  audit (tracked separately).
