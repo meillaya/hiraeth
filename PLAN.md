@@ -280,18 +280,38 @@ Deliverables:
 - Acceptance: CI builds both images in <15 min cold / <5 min warm; web image
   contains no Obscura; `cargo test`/clippy clean; binary size budget recorded.
 
-### Stage 5 — Data role split (gated on research)
-- Decide with the research note (Litestream 0.5, LiteFS, libSQL/Turso,
-  Postgres) using: read freshness, single-writer safety, failure modes, cost,
-  porting effort, operator burden.
-- If SQLite replication wins: writer owns the volume and replicates to R2;
-  API/export restore replicas without the volume; export runs as a one-shot
-  job anywhere.
-- Acceptance: writer restart does not lose ack'd data; a reader is within the
-  agreed freshness (e.g., 60 s); export runs with no volume; failure drills
-  documented; rollback to the single-service shape.
-- If no option passes: record the decision to keep the single writer and stop
-  there; do not half-split.
+### Stage 5 — Data role split (research complete; implementation gated)
+
+Research (Staff Engineer, 2026-12-07) tested Litestream 0.5.19 against a
+production-shaped 50 MB copy. Decision: **Litestream → R2**. LiteFS is rejected
+(Cloud retired, FUSE/privileged); libSQL/Turso is a 2–4 week port with remote
+writes; Postgres reverses the cutover.
+
+- Writer stays the existing `web` service with the `/data` volume:
+  `litestream replicate -restore-if-db-not-exists -exec "hiraeth entrypoint"
+  /data/hiraeth.db s3://<bucket>/db?endpoint=$R2_ENDPOINT`.
+- New `web-read` service, no volume: at boot
+  `litestream restore -f -follow-interval 5s -o /tmp/hiraeth.db <replica>`,
+  wait for the file, then `PRAGMA journal_mode = DELETE` **once before any
+  reader opens the replica**, then `hiraeth serve` with a read-only pool.
+- This conversion is the phase-1 go/no-go gate: in WAL mode, follow mode
+  applied no updates while any reader connection was open; with DELETE mode,
+  four pooled readers saw five consecutive writes in 0.75–1.00 s, and follow
+  resumed from its `-txid` sidecar after restart.
+- Route `/api/*`, `/covers/*`, `/health`, `/ready` and the static fallback to
+  `web-read`; keep `/admin/*` and `/ops` on the writer; move the export to the
+  reader (it is read-only) in phase 2.
+- Freshness 1–5 s. R2 cost is dominated by follow polling (~free at 5 s). An R2
+  outage leaves both sides on the last snapshot; volume loss restores from R2.
+  There is no fencing and only one replica destination: never clone the
+  writer; enable bucket versioning for a second copy.
+- Alternative if the only goal is separating export/worker from serving: a
+  process split inside the existing service (about a day, no replication).
+- Acceptance: the DELETE-mode gate holds for 24 h on staging; reader freshness
+  ≤5 s under load; writer restart loses no acknowledged data; volume-loss
+  restore drill passes; export runs with no volume; rollback to the
+  single-service shape exists.
+- Do not start until the phase-1 gate passes; no half-split.
 
 ### Stage 6 — Observability and operations
 - OTel traces/metrics, `/metrics`, JSON logs, container memory/CPU budgets in
@@ -368,7 +388,7 @@ Deliverables:
 | 2 — streaming export | next | the disk export still writes ~126 MB in the origin; its page cache spikes until the next stamp-skip restart |
 | 3 — edge cache/lockdown | partial | origin gate live: direct origin 403, `/ready` 200, edge 200; per-release 304s and `_redirects`; asset hashing and the public-API edge cache are pending |
 | 4 — repo/build | pending | cargo-chef, separate fetchd image, server module split, Worker CI deploy |
-| 5 — DB roles | research in flight | Staff Engineer note; no code until the decision |
+| 5 — DB roles | research complete, implementation gated | Litestream 0.5.19 → R2; phase-1 gate is `journal_mode=DELETE` before serving a follow replica |
 | 6 — observability | pending | OTel/metrics, container budget in CI, alerts |
 
 Verified after cutover: the release is served from R2 (manifest ETag on
