@@ -1186,6 +1186,9 @@ fn all_command(args: &[String]) -> Result<()> {
         }
         std::fs::rename(&staging, &site).context("swap in the boot site")?;
         let _ = std::fs::remove_dir_all(&previous);
+        // The export child released its pages before exiting; a second pass
+        // catches files that were still in writeback and are now clean.
+        hiraeth_server::release_export_cache(&site);
         println!(
             "{}",
             serde_json::to_string(&json!({
@@ -1250,8 +1253,16 @@ fn all_command(args: &[String]) -> Result<()> {
 /// previous export serving.
 fn spawn_export_refresh(db: PathBuf, site: PathBuf, base_url: String, interval_seconds: u64) {
     std::thread::spawn(move || {
+        // The database file and its WAL change whenever a write commits, so an
+        // idle worker does not need a re-export (and its transient memory) at
+        // every interval.
+        let mut last_stamp = database_stamp(&db);
         loop {
             std::thread::sleep(std::time::Duration::from_secs(interval_seconds.max(60)));
+            let stamp = database_stamp(&db);
+            if stamp == last_stamp {
+                continue;
+            }
             let next = PathBuf::from(format!("{}.next", site.display()));
             let previous = PathBuf::from(format!("{}.previous", site.display()));
             let started = std::time::Instant::now();
@@ -1279,6 +1290,8 @@ fn spawn_export_refresh(db: PathBuf, site: PathBuf, base_url: String, interval_s
                         continue;
                     }
                     let _ = std::fs::remove_dir_all(&previous);
+                    hiraeth_server::release_export_cache(&site);
+                    last_stamp = stamp;
                     println!(
                         "{}",
                         serde_json::to_string(&json!({
@@ -1303,6 +1316,27 @@ fn spawn_export_refresh(db: PathBuf, site: PathBuf, base_url: String, interval_s
             }
         }
     });
+}
+
+/// A cheap change fingerprint for the refresh loop: length and mtime of the
+/// database file and its write-ahead log (both change on commit).
+fn database_stamp(db: &std::path::Path) -> (u64, u128, u64, u128) {
+    let stamp = |path: &std::path::Path| match std::fs::metadata(path) {
+        Ok(meta) => {
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map(|since| since.as_nanos())
+                .unwrap_or(0);
+            (meta.len(), modified)
+        }
+        Err(_) => (0, 0),
+    };
+    let (db_len, db_modified) = stamp(db);
+    let wal = PathBuf::from(format!("{}-wal", db.display()));
+    let (wal_len, wal_modified) = stamp(&wal);
+    (db_len, db_modified, wal_len, wal_modified)
 }
 
 fn soak_command(args: &[String]) -> Result<()> {

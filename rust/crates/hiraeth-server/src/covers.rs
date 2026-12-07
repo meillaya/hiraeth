@@ -144,7 +144,7 @@ pub(crate) async fn cover_file(State(state): State<AppState>, Path(raw): Path<St
     let cache = CoverCache::new(&cache_root);
     let local_path = cache_root.join(&cover.name);
 
-    let mut body = tokio::fs::read(&local_path).await.ok();
+    let mut body = crate::read_static_file(&local_path).await.ok();
 
     if body.is_none()
         && let Some(store) = state.cover_store.clone()

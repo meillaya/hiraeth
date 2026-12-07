@@ -416,6 +416,23 @@ pub async fn serve(db: PathBuf, site: PathBuf, port: u16) -> Result<()> {
     // default and tunable; 0 disables a cache entirely.
     let response_cache_bytes = env_bytes("HIRAETH_RESPONSE_CACHE_BYTES", 4 * 1024 * 1024);
     let static_cache_bytes = env_bytes("HIRAETH_STATIC_CACHE_BYTES", 8 * 1024 * 1024);
+    // Railway counts the cgroup's page cache in the service's memory. The
+    // export and static reads release their pages as they go; this sweeper
+    // catches pages that were still in writeback and the database's cache.
+    let sweep_seconds = env_bytes("HIRAETH_PAGE_CACHE_SWEEP_SECONDS", 0);
+    if sweep_seconds > 0 {
+        let sweep_db = db.clone();
+        let sweep_site = site.clone();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(sweep_seconds.max(10) as u64));
+                release_tree_cache(&sweep_site);
+                if let Ok(file) = std::fs::File::open(&sweep_db) {
+                    release_file_cache(file.as_raw_fd());
+                }
+            }
+        });
+    }
     let state = AppState {
         db: Arc::new(read_pool),
         db_path: db.clone(),
@@ -440,6 +457,7 @@ pub async fn serve(db: PathBuf, site: PathBuf, port: u16) -> Result<()> {
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/ops", get(ops))
+        .route("/ops/memory.json", get(ops_memory))
         .route("/ops/audit.json", get(ops_audit))
         .route("/admin", get(admin))
         .route("/admin/candidates", get(admin_candidates))
@@ -586,7 +604,7 @@ async fn static_first(
 /// Railway's memory metric is the container's cgroup usage, and file cache
 /// counts against it. A catalogue page is cheap to fault back in from the
 /// volume, so the served page does not need to stay resident.
-async fn read_static_file(path: &FsPath) -> std::io::Result<Vec<u8>> {
+pub(crate) async fn read_static_file(path: &FsPath) -> std::io::Result<Vec<u8>> {
     use tokio::io::AsyncReadExt;
     let mut file = tokio::fs::File::open(path).await?;
     let mut body = Vec::new();
@@ -1207,6 +1225,70 @@ async fn ops_audit(State(state): State<AppState>, headers: HeaderMap) -> Respons
             json_error(StatusCode::INTERNAL_SERVER_ERROR, "audit worker failed")
         }
     }
+}
+
+/// Container-level memory facts, for right-sizing the deployment: the server
+/// process's own rollup plus the cgroup totals Railway meters.
+async fn ops_memory(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(response) = require_ops(&headers) {
+        return response;
+    }
+    let mut rollup = serde_json::Map::new();
+    if let Ok(text) = std::fs::read_to_string("/proc/self/smaps_rollup") {
+        for line in text.lines() {
+            if let Some((key, rest)) = line.split_once(':') {
+                let value = rest.trim().trim_end_matches(" kB").trim();
+                if let Ok(number) = value.parse::<u64>() {
+                    rollup.insert(key.to_string(), json!(number));
+                }
+            }
+        }
+    }
+    let mut stat = serde_json::Map::new();
+    if let Ok(text) = std::fs::read_to_string("/sys/fs/cgroup/memory.stat") {
+        for line in text.lines() {
+            if let Some((key, value)) = line.split_once(' ')
+                && matches!(
+                    key,
+                    "anon"
+                        | "file"
+                        | "active_file"
+                        | "inactive_file"
+                        | "file_dirty"
+                        | "file_writeback"
+                        | "file_mapped"
+                        | "anon_thp"
+                )
+                && let Ok(number) = value.trim().parse::<u64>()
+            {
+                stat.insert(key.to_string(), json!(number));
+            }
+        }
+    }
+    let current = std::fs::read_to_string("/sys/fs/cgroup/memory.current")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    let mounts = std::fs::read_to_string("/proc/mounts")
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains(" /data "))
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    // 0 means the kernel accepted the request; any other value is an errno.
+    let fadvise = std::fs::File::open(state.site.join("index.html"))
+        .ok()
+        .map(|file| unsafe {
+            libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED)
+        });
+    json_response(
+        StatusCode::OK,
+        json!({
+            "smaps_rollup_kib": rollup,
+            "cgroup": { "memory_current_bytes": current, "memory_stat_bytes": stat },
+            "site_mounts": mounts,
+            "site_index_fadvise": fadvise,
+        }),
+    )
 }
 
 async fn admin(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -4843,6 +4925,11 @@ pub fn release_export_cache(root: &FsPath) {
     unsafe {
         libc::syncfs(dir.as_raw_fd());
     }
+    release_dir_cache(root);
+}
+
+/// Drop the page cache of the whole tree (the periodic sweeper's pass).
+pub fn release_tree_cache(root: &FsPath) {
     release_dir_cache(root);
 }
 
