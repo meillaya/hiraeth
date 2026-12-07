@@ -273,8 +273,10 @@ Delivered in `04cad50` (2026-12-07):
   identical release id (`eadc4d0d…`, 7,652 files, 112,680,700 bytes); the
   production boot publish took **3,472 ms** (render 2,880 ms), uploaded **0
   blobs** because the pointer already served that release, and wrote no tree;
-  page cache stayed flat (59 MB current, no publish-time growth); workspace
-  tests/clippy/fmt pass.
+  a live refresh publish took **3,917 ms** with memory flat at 59 MB across the
+  event; a cold publish to a test prefix uploaded 7,650 blobs / 112.7 MB in
+  148 s and the release id matched the disk export; workspace tests/clippy/fmt
+  pass.
 - Rollback: redeploy the previous image (`72968dc`), which stages the tree.
 
 ### Stage 3 — Edge caching, hashed assets, origin lockdown

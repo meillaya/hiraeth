@@ -537,3 +537,20 @@ writes the manifest and swaps the pointer.
   `pointer_written: false`. No staging tree was written; memory stayed at
   **59 MB** with no publish-time page-cache growth. The previous image's publish
   of the same content took 129.9 s and wrote a 126 MB tree.
+- Cold streaming publish (same sink, `HIRAETH_EDGE_PREFIX=selftest`, R2,
+  `tmp/prod-migrated.db`): 148.4 s for 7,650 uploaded blobs / 112,675,675 B
+  with 2 blobs deduplicated inside the release and the pointer written last;
+  the manifest (7,652 files) and a sampled `index.html` blob hashed back to the
+  manifest sha256, and the release id was again `eadc4d0d…`. The selftest
+  prefix was deleted afterwards (`aws s3 rm --recursive`, verified empty). The
+  Stage 1 disk-tree publish of the same content took 129.9 s, so streaming
+  costs ~15% on a cold publish and saves the 126 MB tree; unchanged publishes
+  are ~3.5–4.5 s with zero uploads.
+- Memory after the streaming deploy (deployment `4de7e9fa`): 59 MB while the
+  database pages are warm, dipping to **7.9–8.1 MB** when the clean page cache
+  is reclaimed while idle — the container no longer carries a static tree.
+- Refresh publish on the live service (`export.publish` at 15:21:40Z, triggered
+  by worker writes): **3,917 ms**, 7,652 files, 0 uploads, pointer unchanged.
+  Memory across the event: 59 MB at 15:21:12, 59 MB at 15:22:14 — the old
+  content-change publish wrote the tree and spiked the metric; this one does
+  not.
