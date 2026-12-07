@@ -699,6 +699,268 @@ pub fn rollback(config: &Config, release_id: &str) -> Result<PublishSummary> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// Retention
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct GcOptions {
+    /// Releases to keep, including the current one. Clamped to at least one.
+    pub keep: usize,
+    /// A blob younger than this is never deleted, even unreferenced: an
+    /// in-flight publish uploads its blobs before it writes the manifest.
+    pub grace: Duration,
+    pub dry_run: bool,
+}
+
+impl Default for GcOptions {
+    fn default() -> Self {
+        Self {
+            keep: 5,
+            grace: Duration::from_secs(86_400),
+            dry_run: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct GcSummary {
+    pub keep: usize,
+    pub kept_manifests: usize,
+    pub manifests_deleted: usize,
+    pub blobs_deleted: usize,
+    pub blobs_kept: usize,
+    pub bytes_freed: u64,
+    pub dry_run: bool,
+    pub elapsed_ms: u128,
+}
+
+/// The release ids a GC keeps: the current release plus the newest others.
+pub fn retained_manifests(
+    current: Option<&str>,
+    releases: &[(String, u64)],
+    keep: usize,
+) -> HashSet<String> {
+    let keep = keep.max(1);
+    let mut ordered: Vec<&(String, u64)> = releases.iter().collect();
+    ordered.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    let mut retained: HashSet<String> = ordered
+        .iter()
+        .take(keep)
+        .map(|(id, _)| id.clone())
+        .collect();
+    if let Some(current) = current {
+        retained.insert(current.to_string());
+    }
+    retained
+}
+
+/// Unreferenced blobs older than the cutoff. Entries are (hash, bytes, modified).
+pub fn deletable_blobs(
+    referenced: &HashSet<String>,
+    blobs: &[(String, u64, u64)],
+    cutoff: u64,
+) -> Vec<(String, u64)> {
+    blobs
+        .iter()
+        .filter(|(hash, _, modified)| *modified < cutoff && !referenced.contains(hash))
+        .map(|(hash, bytes, _)| (hash.clone(), *bytes))
+        .collect()
+}
+
+struct ListedObject {
+    key: String,
+    size: u64,
+    modified: u64,
+}
+
+fn list_prefix(
+    bucket: &Bucket,
+    credentials: &Credentials,
+    agent: &ureq::Agent,
+    prefix: &str,
+) -> Result<Vec<ListedObject>> {
+    let mut listed = Vec::new();
+    let mut token: Option<String> = None;
+    loop {
+        let mut action = bucket.list_objects_v2(Some(credentials));
+        action.with_prefix(prefix.to_string());
+        if let Some(token) = &token {
+            action.with_continuation_token(token.clone());
+        }
+        let url = action.sign(Duration::from_secs(600));
+        let body = agent
+            .get(url.as_str())
+            .call()
+            .with_context(|| format!("list {prefix}"))?
+            .body_mut()
+            .with_config()
+            .limit(64 * 1024 * 1024)
+            .read_to_string()
+            .with_context(|| format!("read the {prefix} listing"))?;
+        let parsed = rusty_s3::actions::ListObjectsV2::parse_response(&body)
+            .with_context(|| format!("parse the {prefix} listing"))?;
+        for content in parsed.contents {
+            let modified = content
+                .last_modified
+                .as_deref()
+                .and_then(|value| {
+                    time::OffsetDateTime::parse(
+                        value,
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .ok()
+                })
+                .map(|value| value.unix_timestamp().max(0) as u64)
+                .unwrap_or(0);
+            listed.push(ListedObject {
+                key: content.key,
+                size: content.size.unwrap_or(0),
+                modified,
+            });
+        }
+        token = parsed.next_continuation_token;
+        if token.is_none() {
+            return Ok(listed);
+        }
+    }
+}
+
+fn delete_keys(bucket: &Bucket, credentials: &Credentials, keys: Vec<String>) -> Result<usize> {
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let failures = Mutex::new(Vec::<String>::new());
+    let index = AtomicUsize::new(0);
+    let workers = 16usize.min(keys.len());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let agent = agent();
+                loop {
+                    let at = index.fetch_add(1, Ordering::Relaxed);
+                    if at >= keys.len() {
+                        break;
+                    }
+                    let action = bucket.delete_object(Some(credentials), &keys[at]);
+                    let url = action.sign(Duration::from_secs(600));
+                    let result = agent.delete(url.as_str()).call();
+                    match result {
+                        Ok(response) if (200..300).contains(&response.status().as_u16()) => {}
+                        Ok(response) => failures.lock().unwrap().push(format!(
+                            "{}: HTTP {}",
+                            keys[at],
+                            response.status()
+                        )),
+                        Err(error) => failures
+                            .lock()
+                            .unwrap()
+                            .push(format!("{}: {error}", keys[at])),
+                    }
+                }
+            });
+        }
+    });
+    let failures = failures.into_inner().unwrap_or_default();
+    if !failures.is_empty() {
+        bail!(
+            "{} of {} deletes failed (first: {})",
+            failures.len(),
+            keys.len(),
+            failures[0]
+        );
+    }
+    Ok(keys.len())
+}
+
+/// Delete blobs no retained release references and manifests past retention.
+///
+/// The current release is always kept. A blob is only deleted when it is
+/// unreferenced *and* older than `options.grace`, so a publish that has
+/// uploaded blobs but not yet written its manifest cannot lose them.
+pub fn gc(config: &Config, options: &GcOptions) -> Result<GcSummary> {
+    let started = Instant::now();
+    let (bucket, credentials) = config.s3()?;
+    let agent = agent();
+    let manifests = list_prefix(&bucket, &credentials, &agent, &config.key("manifests/"))?;
+    let mut releases: Vec<(String, u64)> = Vec::new();
+    let mut files_by_release: HashMap<String, Vec<ReleaseFile>> = HashMap::new();
+    for object in &manifests {
+        let Some(id) = object
+            .key
+            .rsplit('/')
+            .next()
+            .and_then(|name| name.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        if let Some(bytes) = get_bytes(&bucket, &credentials, &agent, &object.key)? {
+            let release: Release = serde_json::from_slice(&bytes)
+                .with_context(|| format!("parse manifest {}", object.key))?;
+            releases.push((id.to_string(), release.created));
+            files_by_release.insert(id.to_string(), release.files);
+        }
+    }
+    let current = current_release(config)?.map(|release| release.release);
+    let retained = retained_manifests(current.as_deref(), &releases, options.keep);
+    let stale_manifests: Vec<String> = manifests
+        .iter()
+        .filter(|object| {
+            object
+                .key
+                .rsplit('/')
+                .next()
+                .and_then(|name| name.strip_suffix(".json"))
+                .map(|id| !retained.contains(id))
+                .unwrap_or(false)
+        })
+        .map(|object| object.key.clone())
+        .collect();
+    let mut referenced: HashSet<String> = HashSet::new();
+    for id in &retained {
+        if let Some(files) = files_by_release.get(id) {
+            for file in files {
+                referenced.insert(file.sha256.clone());
+            }
+        }
+    }
+    let blobs = list_prefix(&bucket, &credentials, &agent, &config.key("blobs/"))?;
+    let inventory: Vec<(String, u64, u64)> = blobs
+        .iter()
+        .filter_map(|object| {
+            object
+                .key
+                .rsplit('/')
+                .next()
+                .map(|hash| (hash.to_string(), object.size, object.modified))
+        })
+        .collect();
+    let cutoff = now_seconds().saturating_sub(options.grace.as_secs());
+    let deletable = deletable_blobs(&referenced, &inventory, cutoff);
+    let bytes_freed: u64 = deletable.iter().map(|(_, bytes)| bytes).sum();
+    let blobs_kept = inventory.len().saturating_sub(deletable.len());
+    let mut manifests_deleted = 0usize;
+    let mut blobs_deleted = 0usize;
+    if !options.dry_run {
+        manifests_deleted = delete_keys(&bucket, &credentials, stale_manifests)?;
+        let keys: Vec<String> = deletable
+            .iter()
+            .map(|(hash, _)| config.key(&format!("blobs/{hash}")))
+            .collect();
+        blobs_deleted = delete_keys(&bucket, &credentials, keys)?;
+    }
+    Ok(GcSummary {
+        keep: options.keep.max(1),
+        kept_manifests: retained.len(),
+        manifests_deleted,
+        blobs_deleted,
+        blobs_kept,
+        bytes_freed,
+        dry_run: options.dry_run,
+        elapsed_ms: started.elapsed().as_millis(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -793,5 +1055,39 @@ mod tests {
         assert_eq!(c.sha256, sha256_hex(b"<h1>c</h1>"));
         assert_eq!(c.content_type, "text/html; charset=utf-8");
         assert_eq!(files.iter().find(|f| f.path == "a.html").unwrap().bytes, 6);
+    }
+
+    #[test]
+    fn retention_always_keeps_the_current_release() {
+        let releases = vec![
+            ("old".to_string(), 100),
+            ("current".to_string(), 200),
+            ("new".to_string(), 300),
+        ];
+        let kept = retained_manifests(Some("current"), &releases, 2);
+        assert_eq!(kept.len(), 2);
+        assert!(kept.contains("new") && kept.contains("current"));
+        assert!(!kept.contains("old"));
+
+        let kept = retained_manifests(Some("old"), &releases, 1);
+        assert_eq!(kept.len(), 2);
+        assert!(kept.contains("new") && kept.contains("old"));
+
+        // A current release missing from the listing is still kept.
+        let kept = retained_manifests(Some("unlisted"), &[], 3);
+        assert_eq!(kept.len(), 1);
+        assert!(kept.contains("unlisted"));
+    }
+
+    #[test]
+    fn gc_deletes_only_unreferenced_blobs_past_the_grace_period() {
+        let referenced: HashSet<String> = ["kept".to_string()].into_iter().collect();
+        let blobs = vec![
+            ("kept".to_string(), 10, 0),
+            ("young".to_string(), 20, 500),
+            ("old".to_string(), 30, 100),
+        ];
+        let deletable = deletable_blobs(&referenced, &blobs, 200);
+        assert_eq!(deletable, vec![("old".to_string(), 30)]);
     }
 }

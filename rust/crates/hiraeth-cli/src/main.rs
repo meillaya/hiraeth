@@ -26,6 +26,7 @@ fn main() -> Result<()> {
         Some("export-site") => export_site_command(&args[1..]),
         Some("edge-publish") => edge_publish_command(&args[1..]),
         Some("edge-rollback") => edge_rollback_command(&args[1..]),
+        Some("edge-gc") => edge_gc_command(&args[1..]),
         Some("publish-plan") => publish_plan_command(&args[1..]),
         Some("publish-local") => publish_local_command(&args[1..]),
         Some("publish-r2") => publish_r2_command(&args[1..]),
@@ -1240,6 +1241,30 @@ fn edge_publish_command(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Delete blobs no retained release references and manifests past retention.
+/// Dry-run unless `--apply` is given.
+fn edge_gc_command(args: &[String]) -> Result<()> {
+    let keep = option(args, "--keep")
+        .map(|value| value.parse::<usize>())
+        .transpose()
+        .context("parse --keep")?
+        .unwrap_or(5);
+    let grace_hours = option(args, "--grace-hours")
+        .map(|value| value.parse::<u64>())
+        .transpose()
+        .context("parse --grace-hours")?
+        .unwrap_or(24);
+    let config = hiraeth_edge::Config::from_env()?;
+    let options = hiraeth_edge::GcOptions {
+        keep,
+        grace: std::time::Duration::from_secs(grace_hours.saturating_mul(3600)),
+        dry_run: !flag(args, "--apply"),
+    };
+    let summary = hiraeth_edge::gc(&config, &options)?;
+    println!("{}", serde_json::to_string(&summary)?);
+    Ok(())
+}
+
 fn edge_rollback_command(args: &[String]) -> Result<()> {
     let release =
         option(args, "--release").context("edge-rollback needs the release id: --release <id>")?;
@@ -1892,6 +1917,7 @@ fn usage() {
            hiraeth publish-plan --previous <manifest> --current <manifest>\n\
            hiraeth publish-local --dir <site> --target <live-dir>\n\
            hiraeth edge-publish [--db <path>] [--base-url <url>] [--dry-run]\n\
+           hiraeth edge-gc [--keep <n>] [--grace-hours <n>] [--apply]\n\
            hiraeth edge-rollback --release <id>\n\
            hiraeth r2-create-bucket\n\
            hiraeth job-enqueue --kind <kind> [--payload <json>] [--db <sqlite-file>]\n\

@@ -69,8 +69,9 @@ fn public_layout_is_self_contained() {
     assert!(html.contains(r#"<main id="main">"#));
     assert!(html.contains("Books &amp; Reviews · Hiraeth"));
     assert!(html.contains("A &lt;description&gt; with &amp; ampersands"));
-    assert!(html.contains(r#"href="/assets/css/app.css""#));
-    assert!(html.contains(r#"src="/assets/js/hiraeth.js""#));
+    let version = hiraeth_render::layout::asset_version();
+    assert!(html.contains(&format!(r#"href="/assets/v/{version}/css/app.css""#)));
+    assert!(html.contains(&format!(r#"src="/assets/v/{version}/js/hiraeth.js""#)));
     assert!(html.contains(r#"href="/images/logo/favicon.svg""#));
     assert!(html.ends_with("</html>\n"));
     assert_self_contained(&html, "public layout");

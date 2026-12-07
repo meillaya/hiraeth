@@ -11,6 +11,12 @@ function objects() {
 		{ path: "index.html", sha256: sha("1"), bytes: 5, content_type: "text/html; charset=utf-8" },
 		{ path: "books/x/index.html", sha256: sha("2"), bytes: 5, content_type: "text/html; charset=utf-8" },
 		{ path: "assets/css/app.css", sha256: sha("3"), bytes: 5, content_type: "text/css; charset=utf-8" },
+		{
+			path: "assets/v/abc123/css/app.css",
+			sha256: sha("8"),
+			bytes: 5,
+			content_type: "text/css; charset=utf-8",
+		},
 		{ path: "404/index.html", sha256: sha("4"), bytes: 5, content_type: "text/html; charset=utf-8" },
 		{
 			path: "contributors-role-author/index.html",
@@ -26,6 +32,7 @@ function objects() {
 		[`site/blobs/${sha("1")}`]: "<h1>home</h1>",
 		[`site/blobs/${sha("2")}`]: "<h1>book</h1>",
 		[`site/blobs/${sha("3")}`]: "body{color:red}",
+		[`site/blobs/${sha("8")}`]: "body{color:blue}",
 		[`site/blobs/${sha("4")}`]: "<h1>404</h1>",
 		[`site/blobs/${sha("5")}`]: "<h1>authors</h1>",
 		[`site/blobs/${sha("6")}`]: "/old /new 301\n/books/long /books/short/ 302\n",
@@ -102,6 +109,16 @@ test("serves assets with a longer cache lifetime", async () => {
 	assert.equal(await response.text(), "body{color:red}");
 	assert.equal(response.headers.get("content-type"), "text/css; charset=utf-8");
 	assert.match(response.headers.get("cache-control"), /max-age=300/);
+});
+
+test("serves a content-versioned asset immutably", async () => {
+	const response = await worker.fetch(
+		new Request("https://site.test/assets/v/abc123/css/app.css"),
+		env(),
+	);
+	assert.equal(response.status, 200);
+	assert.equal(await response.text(), "body{color:blue}");
+	assert.equal(response.headers.get("cache-control"), "public, max-age=31536000, immutable");
 });
 
 test("applies _redirects from the release", async () => {

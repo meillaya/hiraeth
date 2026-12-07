@@ -1,6 +1,60 @@
 //! Public document shell and the minimal operator shell.
 
 use crate::html::escape;
+use sha2::{Digest, Sha256};
+use std::sync::OnceLock;
+
+/// Content version of the compiled CSS/JS bundle.
+///
+/// Pages reference assets under `/assets/v/<version>/`, so any deploy that
+/// changes an asset changes the URL: the edge can serve those paths immutably,
+/// and a page cached before a deploy cannot mix old and new assets.
+pub fn asset_version() -> &'static str {
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION.get_or_init(|| {
+        let mut hasher = Sha256::new();
+        for source in [
+            include_str!("../../../../assets/css/tokens.css"),
+            include_str!("../../../../assets/css/hiraeth.css"),
+            include_str!("../../../../assets/js/hiraeth.js"),
+            include_str!("../../../../assets/js/chrome.js"),
+            include_str!("../../../../assets/js/search.js"),
+            include_str!("../../../../assets/js/shelf.js"),
+            include_str!("../../../../assets/js/related.js"),
+            include_str!("../../../../assets/static/catalog.js"),
+        ] {
+            hasher.update((source.len() as u64).to_le_bytes());
+            hasher.update(source.as_bytes());
+        }
+        let digest = hasher.finalize();
+        digest
+            .iter()
+            .take(6)
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    })
+}
+
+fn versioned_asset(path: &str) -> Option<String> {
+    let trimmed = path.trim_start_matches('/');
+    let (directory, name) = trimmed
+        .strip_prefix("assets/css/")
+        .map(|rest| ("css", rest))
+        .or_else(|| trimmed.strip_prefix("assets/js/").map(|rest| ("js", rest)))?;
+    Some(format!("/assets/v/{}/{directory}/{name}", asset_version()))
+}
+
+/// The URL a page should use for an asset: CSS and JS live under the content
+/// version, everything else keeps its path.
+pub fn asset_url(path: &str) -> String {
+    versioned_asset(path).unwrap_or_else(|| path.to_string())
+}
+
+/// The relative path the exporter writes an asset to (the same rule as
+/// [`asset_url`]).
+pub fn asset_path(path: &str) -> String {
+    asset_url(path).trim_start_matches('/').to_string()
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SiteCounts {
@@ -63,8 +117,8 @@ pub fn page(doc: Doc) -> String {
     <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
     <link rel="apple-touch-icon" href="/images/logo/apple-touch-icon.png">
     <link rel="manifest" href="/images/logo/site.webmanifest">
-    <link rel="stylesheet" href="/assets/css/app.css">
-    <script defer type="module" src="/assets/js/hiraeth.js"></script>
+    <link rel="stylesheet" href="{css}">
+    <script defer type="module" src="{script}"></script>
   </head>
   <body class="sb-body antialiased">
     <a class="sb-skip" href="#main">Skip to content</a>
@@ -130,6 +184,8 @@ pub fn page(doc: Doc) -> String {
         title = title,
         robots = robots,
         body = doc.body,
+        css = asset_url("/assets/css/app.css"),
+        script = asset_url("/assets/js/hiraeth.js"),
     )
 }
 
@@ -143,7 +199,7 @@ pub fn admin_page(page_title: &str, body: &str) -> String {
     <meta name="robots" content="noindex">
     <title>{title} · Hiraeth admin</title>
     <link rel="icon" href="/images/logo/favicon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="/assets/css/app.css">
+    <link rel="stylesheet" href="{css}">
   </head>
   <body class="admin-body">
     <div class="admin-shell">
@@ -165,6 +221,7 @@ pub fn admin_page(page_title: &str, body: &str) -> String {
 "##,
         title = escape(page_title),
         body = body,
+        css = asset_url("/assets/css/app.css"),
     )
 }
 
@@ -193,7 +250,14 @@ mod tests {
         let html = page(Doc::new("Books", "Browse books", "<p>body</p>"));
         assert!(html.starts_with("<!DOCTYPE html>"));
         assert!(html.contains("<title>Books · Hiraeth</title>"));
-        assert!(html.contains("src=\"/assets/js/hiraeth.js\""));
+        assert!(html.contains(&format!(
+            "src=\"/assets/v/{}/js/hiraeth.js\"",
+            asset_version()
+        )));
+        assert!(html.contains(&format!(
+            "href=\"/assets/v/{}/css/app.css\"",
+            asset_version()
+        )));
         assert!(!html.contains("csrf"));
         assert!(!html.contains("phoenix"));
         assert!(!html.contains("liveSocket"));

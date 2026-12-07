@@ -77,6 +77,16 @@ The custom domain (`hiraeth.meillaya.com`, zone `meillaya.com`) is attached
 with the Workers domains API; `wrangler deploy` + the custom domain in the
 dashboard is equivalent.
 
+## Assets
+
+CSS and JS are published under `/assets/v/<content version>/`, where the version
+is the SHA-256 of the compiled asset sources (`hiraeth_render::layout::asset_version`).
+Pages reference those URLs, the Worker serves them `public, max-age=31536000,
+immutable`, and the origin's own route for them (used by the dynamic pages and by
+an old HTML miss) returns the same headers. Fonts and images keep stable paths
+with the short TTL. A wrong version segment is a 404, so a stale page can never
+receive a mismatched bundle.
+
 ## API edge cache
 
 Anonymous `GET /api/v1/...` responses are cached in the Worker's cache for

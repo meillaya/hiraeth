@@ -574,3 +574,25 @@ writes the manifest and swaps the pointer.
   binding included in the same metadata (binding list re-read after upload:
   `r2_bucket BUCKET`, `secret_text EDGE_SECRET`); the origin secret came from
   `HIRAETH_EDGE_SECRET` on the service, so the two cannot drift.
+
+### Asset versioning and release GC (2026-12-07)
+
+- `hiraeth_render::layout::asset_version` hashes the compiled `tokens.css`,
+  `hiraeth.css`, and the five JS sources plus the static catalog decoder
+  (SHA-256, 12 hex chars). Pages now emit
+  `/assets/v/78282906ce7b/css/app.css` and `/assets/v/78282906ce7b/js/hiraeth.js`;
+  the export writes the assets at those paths.
+- Local origin check (`hiraeth serve` on the exported tree):
+  `GET /assets/v/78282906ce7b/css/app.css` → 200,
+  `cache-control: public, max-age=31536000, immutable`, 69,315 B;
+  `GET /assets/v/deadbeef0000/css/app.css` → **404**; `/` → 200.
+- The export of `tmp/prod-migrated.db` with versioned URLs produced release
+  `0a281439…`, 7,652 files, 112,909,480 B (the +228,780 B over `eadc4d0d…` is
+  the longer asset URLs in the HTML). `cargo test --workspace --locked`:
+  316 passed, 0 failed; clippy/fmt clean; `node --test cloudflare/worker.test.mjs`:
+  25 passed (adds the immutable versioned-asset case).
+- `hiraeth edge-gc --keep 5` dry run against production R2: 2 manifests kept,
+  0 manifests deleted, 7,650 blobs kept, 0 blobs deleted, 0 B freed — the
+  current and previous releases reference every blob, so nothing is collectable
+  yet. Deletes are opt-in (`--apply`) and skip blobs younger than the 24 h grace
+  window so an in-flight publish cannot lose them.

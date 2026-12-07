@@ -81,6 +81,10 @@ node scripts/qa/rust/browser_qa.js --base-url http://127.0.0.1:4000
   newest displayable trade cover (paperback, hardcover, or ebook; print wins
   only on the same date), newest audiobook/unmodelled fallback. Takedown,
   hidden, uncached, hotlinked, and rights-disallowed assets never render.
+- CSS/JS are content-versioned: pages reference `/assets/v/<version>/...`
+  (`hiraeth_render::layout::asset_version`, SHA-256 of the compiled sources) and
+  both the origin and the edge serve those paths `immutable`, so an HTML page
+  can never pair with a stale bundle after a deploy.
 - Public pages are delivered by the edge release; the origin's local static
   serving is opt-in (`HIRAETH_STATIC_FIRST=true`) and off in production. The
   bounded dynamic renderer is the fallback. DB reads use a small

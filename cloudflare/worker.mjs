@@ -175,6 +175,8 @@ function contentType(path) {
 }
 
 function cacheControl(path) {
+	// `/assets/v/<content version>/...` cannot change under its URL.
+	if (/^assets\/v\//.test(path)) return "public, max-age=31536000, immutable";
 	return /\.(css|js|mjs|woff2?|ttf|otf|png|jpe?g|webp|avif|gif|svg|ico)$/i.test(path)
 		? "public, max-age=300, stale-while-revalidate=600"
 		: "public, max-age=60, stale-while-revalidate=300";

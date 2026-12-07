@@ -837,6 +837,26 @@ async fn static_file(State(state): State<AppState>, uri: Uri) -> impl IntoRespon
         }
     }
 
+    // `/assets/v/<version>/...` is content addressed: immutable for a year.
+    if let Some(rest) = decoded.strip_prefix("assets/v/") {
+        let Some((version, rest)) = rest.split_once('/') else {
+            return not_found();
+        };
+        if version != layout::asset_version() {
+            return not_found();
+        }
+        let Some((body, content_type)) = embedded_asset(&format!("assets/{rest}")) else {
+            return not_found();
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=31536000, immutable"),
+        );
+        return (StatusCode::OK, headers, body.as_bytes().to_vec());
+    }
+
     if let Some((body, content_type)) = embedded_asset(&decoded) {
         let mut headers = HeaderMap::new();
         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -4822,7 +4842,11 @@ pub fn export_site_into(db_path: &FsPath, base_url: &str, out: &mut dyn SiteSink
         .with_context(|| format!("open SQLite database {}", db_path.display()))?;
     conn.execute_batch("PRAGMA query_only = ON;")?;
 
-    write_asset(out, "assets/css/app.css", minified_css().as_bytes())?;
+    write_asset(
+        out,
+        &layout::asset_path("/assets/css/app.css"),
+        minified_css().as_bytes(),
+    )?;
     for (path, source) in [
         (
             "assets/js/hiraeth.js",
@@ -4849,7 +4873,11 @@ pub fn export_site_into(db_path: &FsPath, base_url: &str, out: &mut dyn SiteSink
             include_str!("../../../../assets/static/catalog.js"),
         ),
     ] {
-        write_asset(out, path, source.as_bytes())?;
+        write_asset(
+            out,
+            &layout::asset_path(&format!("/{path}")),
+            source.as_bytes(),
+        )?;
     }
     for asset in ["fonts", "images"] {
         emit_tree(out, asset, &PathBuf::from("priv/static").join(asset))?;
@@ -4887,8 +4915,9 @@ pub fn export_site_into(db_path: &FsPath, base_url: &str, out: &mut dyn SiteSink
             "Books",
             "Browse books from independent literary presses.",
             format!(
-                r#"{}<script defer src="/assets/js/catalog-static.js"></script>"#,
-                views::browse(&browse_books, browse_links, &filters, &publishers, &series)
+                "{}<script defer src=\"{}\"></script>",
+                views::browse(&browse_books, browse_links, &filters, &publishers, &series),
+                layout::asset_url("/assets/js/catalog-static.js")
             ),
         ),
     )?;
@@ -4902,8 +4931,9 @@ pub fn export_site_into(db_path: &FsPath, base_url: &str, out: &mut dyn SiteSink
             "Search",
             "Search the Hiraeth catalogue by title, author, press, or ISBN.",
             format!(
-                r#"{}<script defer src="/assets/js/catalog-static.js"></script>"#,
-                views::search("", &search_books, search_links)
+                "{}<script defer src=\"{}\"></script>",
+                views::search("", &search_books, search_links),
+                layout::asset_url("/assets/js/catalog-static.js")
             ),
         ),
     )?;
@@ -7285,10 +7315,18 @@ mod tests {
             "sitemap.xml",
             "_redirects",
             "robots.txt",
-            "assets/css/app.css",
         ] {
             assert!(sink.files.contains_key(path), "missing {path}");
         }
+        // CSS and JS are emitted under the content version.
+        let css = hiraeth_render::layout::asset_path("/assets/css/app.css");
+        assert!(sink.files.contains_key(&css), "missing {css}");
+        let script = hiraeth_render::layout::asset_path("/assets/js/hiraeth.js");
+        assert!(sink.files.contains_key(&script), "missing {script}");
+        assert!(
+            String::from_utf8_lossy(&sink.files["index.html"])
+                .contains(&format!(r#"href="/{css}""#))
+        );
         assert!(
             sink.files["index.html"].starts_with(b"<!doctype html>".as_slice())
                 || sink.files["index.html"].starts_with(b"<!DOCTYPE html>")
