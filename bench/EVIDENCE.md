@@ -596,3 +596,21 @@ writes the manifest and swaps the pointer.
   current and previous releases reference every blob, so nothing is collectable
   yet. Deletes are opt-in (`--apply`) and skip blobs younger than the 24 h grace
   window so an in-flight publish cannot lose them.
+- Rate limiting live: a persistent-connection burst of 140 API requests returned
+  20 × 429 with `Retry-After` (120-request budget per client per minute, per
+  isolate); a connection-per-request burst spread across isolates stayed under
+  each isolate's budget, which is why the durable control belongs in a
+  Cloudflare WAF rate-limiting rule.
+- Images: `docker build -f Dockerfile` → 55.4 MB, `/usr/local/bin` contains only
+  `hiraeth` and `hiraeth-migrate` (no Obscura, no `hiraeth-fetchd`);
+  `docker build -f Dockerfile.fetchd` → 133 MB with `hiraeth-fetchd` and
+  `obscura`. Both use the cargo-chef planner/cook pair; the fetchd Railway
+  service selects its image with `RAILWAY_DOCKERFILE_PATH=Dockerfile.fetchd`.
+- Live image split (deployments `4c9befb2` web, `bbe9b939` fetchd): the fetchd
+  service now boots the dedicated image (`event="fetchd.startup"`,
+  `auth_configured=true`, `obscura_configured=true`, `manifests=16`,
+  `bind="0.0.0.0:8000"`), and the web service still streams its release
+  (`startup.publish` 3,797 ms, 0 uploads, release `0a281439…`). The fetchd
+  service selects the image with `RAILWAY_DOCKERFILE_PATH=Dockerfile.fetchd`;
+  `railway.json` no longer pins `build.dockerfilePath`, which had been
+  overriding it.
