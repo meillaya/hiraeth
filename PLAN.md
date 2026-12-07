@@ -358,3 +358,28 @@ Deliverables:
   `cloudflare/worker.mjs`, `Dockerfile`, `.github/workflows/rust.yml`.
 - Research inputs: Staff Engineer DB-replication note, Kernel Engineer edge
   audit (tracked separately).
+
+## Execution status (2026-12-07)
+
+| Stage | State | Evidence |
+|---|---|---|
+| 0 — baseline | done | §1 audit (measured memory, publish, DB, build, topology) |
+| 1 — versioned releases | **done** | release `0ae4f98c…`: 7,652 files, 7,650 blobs uploaded, 2 blobs deduplicated, manifest + pointer written; first publish 129.9 s (export 7.0 s, upload 115.6 s); `edge-rollback` re-pointed with 0 uploads; 3 Rust tests + 14 Worker tests; Worker CI job |
+| 2 — streaming export | next | the disk export still writes ~126 MB in the origin; its page cache spikes until the next stamp-skip restart |
+| 3 — edge cache/lockdown | partial | origin gate live: direct origin 403, `/ready` 200, edge 200; per-release 304s and `_redirects`; asset hashing and the public-API edge cache are pending |
+| 4 — repo/build | pending | cargo-chef, separate fetchd image, server module split, Worker CI deploy |
+| 5 — DB roles | research in flight | Staff Engineer note; no code until the decision |
+| 6 — observability | pending | OTel/metrics, container budget in CI, alerts |
+
+Verified after cutover: the release is served from R2 (manifest ETag on
+assets, static body distinct from the dynamic origin), `_redirects` returns
+301, the contributor role page and `/api/v1` work through the edge,
+`/admin` and `/ops` return 401 through the edge and 403 direct, and
+`/health`/`/ready` stay reachable for the platform health check. Origin
+memory after a stamp-skip restart: 67.7 MB (57.4 MB SQLite page cache,
+9.2 MB anon, PSS 17.3 MB).
+
+Not yet exercised: a hard kill in the middle of a publish (the pointer-last
+design and the Worker's no-pointer fallback cover it, but the drill remains)
+and a diff publish against a changed release (the rollback path uploaded zero
+blobs; the diff set is unit-tested).

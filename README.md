@@ -155,7 +155,8 @@ runtime. Required environment:
   prefix in `r2` mode).
 
 Static delivery is the edge's job: the Cloudflare Worker in `cloudflare/`
-serves `site/` from R2 on `hiraeth.meillaya.com`, proxies `/api/*`, `/admin/*`,
+serves content-addressed releases under `site/` from R2 on
+`hiraeth.meillaya.com`, proxies `/api/*`, `/admin/*`,
 `/ops`, `/covers/*`, `/health` and `/ready` to the Rust origin, and falls back
 to the origin's dynamic renderer for pages the export does not contain. See
 `cloudflare/README.md` for the binding and domain setup.

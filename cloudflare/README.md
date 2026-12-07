@@ -1,52 +1,88 @@
 # Hiraeth edge (Cloudflare Worker + R2)
 
-The public site is served by a Worker from R2; the Railway service is the
-dynamic origin (database, `/api/v1`, admin/ops, covers, contributor pages).
+The public site is a set of immutable, content-addressed releases served by a
+Worker from R2. The Railway service is the dynamic origin (database,
+`/api/v1`, admin/ops, covers, contributor pages); it is reachable only through
+the Worker.
 
 ```
 hiraeth.meillaya.com  -> Worker (this directory)
-                         |-- static:  R2 bucket hiraeth-covers, prefix site/
+                         |-- static:  R2 bucket hiraeth-covers
+                         |            site/current.json          (pointer)
+                         |            site/manifests/<id>.json   (path -> sha)
+                         |            site/blobs/<sha256>         (immutable)
                          `-- dynamic: https://hiraeth.up.railway.app
+                                       (requires x-hiraeth-edge)
 ```
 
-The Worker proxies `/api/`, `/admin`, `/ops`, `/covers/`, `/health` and
-`/ready` to the origin, serves redirects from `site/_redirects`, serves the
-exported HTML/JSON/assets from R2, and falls back to the origin for anything
-the export does not contain (contributor detail pages, a new book page, a
-real 404).
+## Release layout and publish flow
 
-## Origin configuration
+| Object | Meaning |
+|---|---|
+| `site/current.json` | `{release, manifest, created}` — the only mutable object |
+| `site/manifests/<release>.json` | `{release, created, files:[{path,sha256,bytes,content_type}]}` |
+| `site/blobs/<sha256>` | immutable bytes, shared by every release |
 
-The Railway service publishes the export instead of serving it:
+`hiraeth edge-publish` renders the catalogue, builds the release, uploads only
+blobs the current release does not have, writes the manifest, and finally
+swaps `current.json`. A failure before the pointer leaves the previous release
+serving; a release is never half-live. `hiraeth edge-rollback --release <id>`
+points the site at an older manifest.
+
+The Worker re-reads the pointer at most every 30 s per isolate, caches
+manifests and `_redirects` by release id, serves `304` for a matching
+`If-None-Match`, and proxies `/api/`, `/admin`, `/ops`, `/covers/`, `/health`
+and `/ready` to the origin. Any static miss goes to the origin's dynamic
+renderer, which is why contributor detail pages and pages newer than the last
+publish still work.
+
+## Required origin configuration
 
 | Variable | Value |
 |---|---|
-| `HIRAETH_STATIC_MODE` | `r2` — export, upload to R2, delete the local tree |
-| `HIRAETH_STATIC_FIRST` | `false` — the origin renders dynamic pages only |
+| `HIRAETH_STATIC_MODE` | `r2` — publish releases; no local static tree |
+| `HIRAETH_STATIC_FIRST` | `false` — the origin never serves static |
 | `HIRAETH_BASE_URL` | `https://hiraeth.meillaya.com` |
-| `R2_ENDPOINT` / `R2_BUCKET` / `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` | the bucket credentials |
+| `HIRAETH_EDGE_SECRET` | the shared secret (same value as the Worker's `EDGE_SECRET`) |
+| `R2_ENDPOINT` / `R2_BUCKET` / `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` | bucket credentials |
 
-When the database or the binary changes, the refresh loop re-exports and
-re-publishes; a restart with an unchanged database and binary skips the export
-(the stamp file is `<HIRAETH_SITE>.publish.stamp` on the volume), so the
-container does not pay the export's page cache for nothing.
+Every origin request except `/health` and `/ready` must carry
+`x-hiraeth-edge: <secret>`; direct traffic gets 403.
 
 ## Deploy the Worker
 
-Bindings: `BUCKET` -> R2 bucket `hiraeth-covers`. The custom domain is attached
-with the Workers domains API (`hiraeth.meillaya.com`, zone `meillaya.com`).
+`wrangler.toml` carries the R2 binding and vars. The secret is a Worker
+secret, not a var:
 
 ```sh
 cd cloudflare
-curl -X PUT "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/hiraeth-site" \
-  -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
-  -F "metadata=@metadata.json;type=application/json" \
-  -F "worker.mjs=@worker.mjs;type=application/javascript+module"
-
-curl -X PUT "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/domains" \
-  -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H "Content-Type: application/json" \
-  --data '{"environment":"production","hostname":"hiraeth.meillaya.com","service":"hiraeth-site","zone_id":"<meillaya.com zone id>"}'
+wrangler secret put EDGE_SECRET        # once; kept across `wrangler deploy`
+wrangler deploy
 ```
 
-The R2 publish is done by the app (`hiraeth publish-r2` remains available for a
-manual publish from a local export tree).
+The API deployment path used during the migration must include the secret in
+the script metadata as a `secret_text` binding on every upload. Deploying
+`metadata.json` alone removes the binding; the Worker then stops sending
+`x-hiraeth-edge` and the origin returns 403 for every request. Treat the
+secret as part of the deployment manifest.
+
+```sh
+# metadata with the secret (value from the secret store, never the repo)
+{"main_module":"worker.mjs","compatibility_date":"2026-12-01",
+ "bindings":[{"type":"r2_bucket","name":"BUCKET","bucket_name":"hiraeth-covers"},
+             {"type":"secret_text","name":"EDGE_SECRET","text":"..."}]}
+```
+
+The custom domain (`hiraeth.meillaya.com`, zone `meillaya.com`) is attached
+with the Workers domains API; `wrangler deploy` + the custom domain in the
+dashboard is equivalent.
+
+## Tests
+
+```sh
+node --test cloudflare/worker.test.mjs
+```
+
+Covers the release lookup, directory/index resolution, `_redirects`, role
+pages, 304s, HEAD, the origin fallback, edge-secret forwarding, and path
+traversal rejection.
