@@ -1258,6 +1258,27 @@ async fn ops_memory(
             Err(error) => json!({ "error": error.to_string(), "inactive_file_before": inactive }),
         };
     }
+    // `?probe=1` writes a scratch file on the volume and reports whether
+    // fadvise actually evicts its pages here; the production volume does not
+    // behave like the local filesystem.
+    let mut probe = Value::Null;
+    if matches!(params.get("probe").map(String::as_str), Some("1" | "true")) {
+        let path = std::path::Path::new("/data/fadvise-probe.bin");
+        let data = vec![7u8; 32 * 1024 * 1024];
+        let written = std::fs::write(path, &data);
+        let before = memory_stat("file");
+        let rc = std::fs::File::open(path).map(|file| unsafe {
+            libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED)
+        });
+        let after = memory_stat("file");
+        let _ = std::fs::remove_file(path);
+        probe = json!({
+            "write_ok": written.is_ok(),
+            "fadvise_rc": rc.ok(),
+            "file_before": before,
+            "file_after": after,
+        });
+    }
     let mut rollup = serde_json::Map::new();
     if let Ok(text) = std::fs::read_to_string("/proc/self/smaps_rollup") {
         for line in text.lines() {
@@ -1311,6 +1332,7 @@ async fn ops_memory(
             "sweep_requested": matches!(params.get("sweep").map(String::as_str), Some("1" | "true")),
             "reclaim_requested": matches!(params.get("reclaim").map(String::as_str), Some("1" | "true")),
             "reclaim": reclaim,
+            "probe": probe,
             "sweep_seconds": std::env::var("HIRAETH_PAGE_CACHE_SWEEP_SECONDS").ok(),
             "site_bytes": tree_bytes(&state.site),
             "db_bytes": std::fs::metadata(&state.db_path).ok().map(|meta| meta.len()),
