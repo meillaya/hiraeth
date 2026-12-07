@@ -4761,16 +4761,66 @@ pub fn export_index(db_path: &FsPath, out: &FsPath, base_url: &str) -> Result<Va
     }))
 }
 
+/// Destination for rendered site files.
+///
+/// The edge publisher streams pages straight into a release, so an export no
+/// longer has to exist on disk: a disk tree puts the whole export (~126 MB) in
+/// the container's page cache, which is memory Railway charges to the service.
+pub trait SiteSink {
+    fn put(&mut self, path: &str, bytes: &[u8]) -> Result<()>;
+}
+
+/// Writes a rendered tree to disk: QA exports and the dynamic static-first mode.
+pub struct DiskSink<'a> {
+    root: &'a FsPath,
+}
+
+impl<'a> DiskSink<'a> {
+    pub fn new(root: &'a FsPath) -> Self {
+        Self { root }
+    }
+}
+
+impl SiteSink for DiskSink<'_> {
+    fn put(&mut self, path: &str, bytes: &[u8]) -> Result<()> {
+        let target = self.root.join(path);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(target, bytes)?;
+        Ok(())
+    }
+}
+
 pub fn export_site(db_path: &FsPath, out: &FsPath, base_url: &str) -> Result<Value> {
-    let started = Instant::now();
-    let conn = Connection::open(db_path)
-        .with_context(|| format!("open SQLite database {}", db_path.display()))?;
-    conn.execute_batch("PRAGMA query_only = ON;")?;
     if out.exists() {
         std::fs::remove_dir_all(out)
             .with_context(|| format!("clear previous export {}", out.display()))?;
     }
     std::fs::create_dir_all(out)?;
+    let mut sink = DiskSink::new(out);
+    let mut summary = export_site_into(db_path, base_url, &mut sink)?;
+    let mut files = Vec::new();
+    collect_files(out, out, &mut files)?;
+    let manifest_files = files.len();
+    std::fs::write(
+        out.join("site-manifest.json"),
+        serde_json::to_vec_pretty(&json!({ "files": files }))?,
+    )?;
+    // The tree is complete and clean now; drop its pages from the file cache.
+    release_export_cache(out);
+    if let Some(summary) = summary.as_object_mut() {
+        summary.insert("manifest_files".to_string(), json!(manifest_files));
+    }
+    Ok(summary)
+}
+
+/// Render the whole catalogue into `sink`, without a staging tree.
+pub fn export_site_into(db_path: &FsPath, base_url: &str, out: &mut dyn SiteSink) -> Result<Value> {
+    let started = Instant::now();
+    let conn = Connection::open(db_path)
+        .with_context(|| format!("open SQLite database {}", db_path.display()))?;
+    conn.execute_batch("PRAGMA query_only = ON;")?;
 
     write_asset(out, "assets/css/app.css", minified_css().as_bytes())?;
     for (path, source) in [
@@ -4802,11 +4852,11 @@ pub fn export_site(db_path: &FsPath, out: &FsPath, base_url: &str) -> Result<Val
         write_asset(out, path, source.as_bytes())?;
     }
     for asset in ["fonts", "images"] {
-        copy_tree(&PathBuf::from("priv/static").join(asset), &out.join(asset))?;
+        emit_tree(out, asset, &PathBuf::from("priv/static").join(asset))?;
     }
     let favicon = PathBuf::from("priv/static/favicon.ico");
     if favicon.is_file() {
-        std::fs::copy(favicon, out.join("favicon.ico"))?;
+        out.put("favicon.ico", &std::fs::read(&favicon)?)?;
     }
 
     let corpus = load_export_corpus(&conn)?;
@@ -5018,18 +5068,18 @@ pub fn export_site(db_path: &FsPath, out: &FsPath, base_url: &str) -> Result<Val
         pages += 1;
     }
 
-    html_bytes += write_export_page(
-        out,
-        "/404",
+    let not_found = layout::page(
         layout::Doc::new(
             "Not found",
             "No page matches that address.",
             layout::not_found_body("Not found", "No page matches that address."),
         )
         .noindex(),
-    )?;
+    );
+    out.put("404/index.html", not_found.as_bytes())?;
+    out.put("404.html", not_found.as_bytes())?;
+    html_bytes += not_found.len();
     pages += 1;
-    std::fs::copy(out.join("404/index.html"), out.join("404.html"))?;
 
     write_export_index(out, &corpus)?;
     write_export_sitemap(
@@ -5040,29 +5090,19 @@ pub fn export_site(db_path: &FsPath, out: &FsPath, base_url: &str) -> Result<Val
         &series,
         &contributor_slugs,
     )?;
-    std::fs::write(
-        out.join("robots.txt"),
+    out.put(
+        "robots.txt",
         format!(
             "User-agent: *\nAllow: /\nDisallow: /ops\nDisallow: /admin\n\nSitemap: {}/sitemap.xml\n",
             base_url.trim_end_matches('/')
-        ),
+        )
+        .as_bytes(),
     )?;
     write_redirects(out, &corpus.book_slugs)?;
 
-    let mut files = Vec::new();
-    collect_files(out, out, &mut files)?;
-    let manifest = json!({
-        "files": files,
-    });
-    std::fs::write(
-        out.join("site-manifest.json"),
-        serde_json::to_vec_pretty(&manifest)?,
-    )?;
-    release_export_cache(out);
     Ok(json!({
         "pages": pages,
         "html_bytes": html_bytes,
-        "manifest_files": manifest["files"].as_array().map(Vec::len).unwrap_or(0),
         "elapsed_ms": started.elapsed().as_millis(),
     }))
 }
@@ -5753,22 +5793,13 @@ fn named_contributor_slugs(conn: &Connection) -> Result<Vec<String>> {
     Ok(slugs)
 }
 
-fn write_asset(out: &FsPath, relative: &str, bytes: &[u8]) -> Result<()> {
-    let path = out.join(relative);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, bytes)?;
-    Ok(())
+fn write_asset(out: &mut dyn SiteSink, relative: &str, bytes: &[u8]) -> Result<()> {
+    out.put(relative, bytes)
 }
 
-fn write_export_page(out: &FsPath, url_path: &str, doc: layout::Doc) -> Result<usize> {
+fn write_export_page(out: &mut dyn SiteSink, url_path: &str, doc: layout::Doc) -> Result<usize> {
     let html = layout::page(doc);
-    let path = out.join(export_path(url_path));
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&path, html.as_bytes())?;
+    out.put(&export_path(url_path).to_string_lossy(), html.as_bytes())?;
     Ok(html.len())
 }
 
@@ -5807,7 +5838,7 @@ fn shorten_segment(segment: &str) -> String {
     format!("{prefix}-{}", &hash[..12])
 }
 
-fn write_export_index(out: &FsPath, corpus: &ExportCorpus) -> Result<()> {
+fn write_export_index(out: &mut dyn SiteSink, corpus: &ExportCorpus) -> Result<()> {
     let mut authors: Vec<String> = Vec::new();
     let mut author_index: HashMap<String, usize> = HashMap::new();
     let mut publishers: Vec<(String, String)> = Vec::new();
@@ -5886,12 +5917,11 @@ fn write_export_index(out: &FsPath, corpus: &ExportCorpus) -> Result<()> {
         "formats": format_values,
         "books": items,
     }))?;
-    std::fs::write(out.join("catalog.json"), payload)?;
-    Ok(())
+    out.put("catalog.json", &payload)
 }
 
 fn write_export_sitemap(
-    out: &FsPath,
+    out: &mut dyn SiteSink,
     base_url: &str,
     books: &[String],
     publishers: &[PublisherSummary],
@@ -5930,11 +5960,10 @@ fn write_export_sitemap(
         ));
     }
     body.push_str("</urlset>\n");
-    std::fs::write(out.join("sitemap.xml"), body)?;
-    Ok(())
+    out.put("sitemap.xml", body.as_bytes())
 }
 
-fn write_redirects(out: &FsPath, books: &[String]) -> Result<()> {
+fn write_redirects(out: &mut dyn SiteSink, books: &[String]) -> Result<()> {
     let mut lines = vec![
         "/publishers/a-strange-object /publishers/deep-vellum 301".to_string(),
         "/publishers/fum-destampa /publishers/deep-vellum 301".to_string(),
@@ -5947,8 +5976,7 @@ fn write_redirects(out: &FsPath, books: &[String]) -> Result<()> {
             lines.push(format!("/books/{slug} /books/{shortened}/ 301"));
         }
     }
-    std::fs::write(out.join("_redirects"), lines.join("\n") + "\n")?;
-    Ok(())
+    out.put("_redirects", (lines.join("\n") + "\n").as_bytes())
 }
 
 fn escape_html(value: &str) -> String {
@@ -5972,6 +6000,24 @@ fn copy_tree(source: &FsPath, destination: &FsPath) -> Result<()> {
             copy_tree(&entry.path(), &target)?;
         } else {
             std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Emit a `priv/static` subtree into a sink under `prefix`, without copying it
+/// to a staging directory first.
+fn emit_tree(out: &mut dyn SiteSink, prefix: &str, source: &FsPath) -> Result<()> {
+    if !source.is_dir() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let path = format!("{prefix}/{}", entry.file_name().to_string_lossy());
+        if entry.file_type()?.is_dir() {
+            emit_tree(out, &path, &entry.path())?;
+        } else {
+            out.put(&path, &std::fs::read(entry.path())?)?;
         }
     }
     Ok(())
@@ -7198,6 +7244,64 @@ mod tests {
         let on_disk = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/openapi.json"))
             .expect("read openapi.json");
         assert_eq!(super::OPENAPI_DOCUMENT.as_bytes(), on_disk.as_slice());
+    }
+
+    struct MemorySink {
+        files: std::collections::BTreeMap<String, Vec<u8>>,
+    }
+
+    impl super::SiteSink for MemorySink {
+        fn put(&mut self, path: &str, bytes: &[u8]) -> anyhow::Result<()> {
+            self.files.insert(path.to_string(), bytes.to_vec());
+            Ok(())
+        }
+    }
+
+    /// The edge publisher streams a release, so an export must never need a
+    /// staging tree: the sink receives every page and nothing lands on disk.
+    #[test]
+    fn export_site_into_streams_without_a_staging_tree() {
+        let dir = std::env::temp_dir().join(format!(
+            "hiraeth-server-stream-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let db = dir.join("catalog.db");
+        {
+            hiraeth_store::Store::open(&db).expect("store");
+        }
+        let mut sink = MemorySink {
+            files: std::collections::BTreeMap::new(),
+        };
+        let summary = super::export_site_into(&db, "https://example.test", &mut sink)
+            .expect("stream the export");
+        assert!(summary["pages"].as_u64().unwrap_or(0) >= 6);
+        for path in [
+            "index.html",
+            "404.html",
+            "404/index.html",
+            "catalog.json",
+            "sitemap.xml",
+            "_redirects",
+            "robots.txt",
+            "assets/css/app.css",
+        ] {
+            assert!(sink.files.contains_key(path), "missing {path}");
+        }
+        assert!(
+            sink.files["index.html"].starts_with(b"<!doctype html>".as_slice())
+                || sink.files["index.html"].starts_with(b"<!DOCTYPE html>")
+        );
+        assert!(
+            sink.files["sitemap.xml"].starts_with(b"<?xml"),
+            "sitemap is XML"
+        );
+        assert!(
+            !dir.join("index.html").exists(),
+            "the streaming export wrote a tree to disk"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

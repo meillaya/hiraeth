@@ -16,14 +16,17 @@ use anyhow::{Context, Result, bail};
 use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_PREFIX: &str = "site";
 const MANIFEST_FILE: &str = "site-manifest.json";
+const UPLOAD_WORKERS: usize = 16;
+const UPLOAD_QUEUE: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseFile {
@@ -180,6 +183,232 @@ fn collect(root: &Path, directory: &Path, files: &mut Vec<ReleaseFile>) -> Resul
     Ok(())
 }
 
+/// The manifest a streaming publish assembles as pages are rendered.
+///
+/// Blobs are content addressed, so a hash the current release already has is
+/// skipped, and two pages that render to the same bytes upload one blob. A
+/// repeated path replaces its earlier entry, which keeps the manifest one entry
+/// per URL even if the renderer emits a page twice.
+pub struct BlobPlan {
+    existing: HashSet<String>,
+    seen: HashSet<String>,
+    files: Vec<ReleaseFile>,
+    positions: HashMap<String, usize>,
+}
+
+impl BlobPlan {
+    pub fn with_existing(existing: HashSet<String>) -> Self {
+        Self {
+            existing,
+            seen: HashSet::new(),
+            files: Vec::new(),
+            positions: HashMap::new(),
+        }
+    }
+
+    /// Record a rendered file. Returns the blob hash to upload, or `None` when
+    /// the current release or an earlier file in this release already has it.
+    pub fn record(&mut self, path: &str, bytes: &[u8]) -> Option<String> {
+        let sha256 = sha256_hex(bytes);
+        let file = ReleaseFile {
+            path: path.to_string(),
+            sha256: sha256.clone(),
+            bytes: bytes.len() as u64,
+            content_type: content_type(path).to_string(),
+        };
+        match self.positions.get(path) {
+            Some(&position) => self.files[position] = file,
+            None => {
+                self.positions.insert(path.to_string(), self.files.len());
+                self.files.push(file);
+            }
+        }
+        if self.existing.contains(&sha256) || !self.seen.insert(sha256.clone()) {
+            return None;
+        }
+        Some(sha256)
+    }
+
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// The manifest entries, sorted so the release id is order independent.
+    pub fn into_files(mut self) -> Vec<ReleaseFile> {
+        self.files.sort_by(|left, right| left.path.cmp(&right.path));
+        self.files
+    }
+}
+
+struct UploadJob {
+    key: String,
+    content_type: String,
+    bytes: Vec<u8>,
+}
+
+/// Streams a rendered site straight into a content-addressed release.
+///
+/// The disk exporter writes a ~126 MB tree to the container volume before the
+/// release is built, and those pages stay in the cgroup's file cache, which
+/// Railway meters. A sink hashes each file as the renderer produces it, queues
+/// the blob for upload, and keeps only its manifest entry: the tree never
+/// exists, and the pointer is written after every queued blob has landed.
+pub struct ReleaseSink {
+    config: Config,
+    plan: BlobPlan,
+    sender: Option<SyncSender<UploadJob>>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+    failures: Arc<Mutex<Vec<String>>>,
+    uploaded: usize,
+    uploaded_bytes: u64,
+    started: Instant,
+}
+
+impl ReleaseSink {
+    pub fn open(config: &Config) -> Result<Self> {
+        let existing: HashSet<String> = current_release(config)?
+            .map(|release| release.files.into_iter().map(|file| file.sha256).collect())
+            .unwrap_or_default();
+        let plan = BlobPlan::with_existing(existing);
+        let (bucket, credentials) = config.s3()?;
+        let (sender, receiver) = sync_channel::<UploadJob>(UPLOAD_QUEUE);
+        let receiver = Arc::new(Mutex::new(receiver));
+        let failures = Arc::new(Mutex::new(Vec::<String>::new()));
+        let mut workers = Vec::with_capacity(UPLOAD_WORKERS);
+        for _ in 0..UPLOAD_WORKERS {
+            let bucket = bucket.clone();
+            let credentials = credentials.clone();
+            let receiver = Arc::clone(&receiver);
+            let failures = Arc::clone(&failures);
+            workers.push(std::thread::spawn(move || {
+                let agent = agent();
+                loop {
+                    let job = {
+                        let guard = match receiver.lock() {
+                            Ok(guard) => guard,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        match guard.recv() {
+                            Ok(job) => job,
+                            Err(_) => return,
+                        }
+                    };
+                    let mut last = String::new();
+                    let mut done = false;
+                    for attempt in 1..=3u64 {
+                        match put_bytes(
+                            &bucket,
+                            &credentials,
+                            &agent,
+                            &job.key,
+                            &job.bytes,
+                            &job.content_type,
+                        ) {
+                            Ok(()) => {
+                                done = true;
+                                break;
+                            }
+                            Err(error) => {
+                                last = error.to_string();
+                                std::thread::sleep(Duration::from_millis(250 * attempt));
+                            }
+                        }
+                    }
+                    if !done && let Ok(mut failures) = failures.lock() {
+                        failures.push(format!("{}: {last}", job.key));
+                    }
+                }
+            }));
+        }
+        Ok(Self {
+            config: config.clone(),
+            plan,
+            sender: Some(sender),
+            workers,
+            failures,
+            uploaded: 0,
+            uploaded_bytes: 0,
+            started: Instant::now(),
+        })
+    }
+
+    /// Queue one rendered file. Blocks while the upload queue is full, which
+    /// bounds memory to the queue plus the workers' in-flight blobs.
+    pub fn add(&mut self, path: &str, bytes: &[u8]) -> Result<()> {
+        let Some(sha256) = self.plan.record(path, bytes) else {
+            return Ok(());
+        };
+        let job = UploadJob {
+            key: self.config.key(&format!("blobs/{sha256}")),
+            content_type: content_type(path).to_string(),
+            bytes: bytes.to_vec(),
+        };
+        self.sender
+            .as_ref()
+            .context("release sink has already been finished")?
+            .send(job)
+            .context("queue a blob upload")?;
+        self.uploaded += 1;
+        self.uploaded_bytes += bytes.len() as u64;
+        Ok(())
+    }
+
+    /// Wait for every queued blob, then write the manifest and swap the
+    /// pointer. A failed upload leaves the previous release serving.
+    pub fn finish(mut self) -> Result<PublishSummary> {
+        self.sender.take();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+        let failures = self
+            .failures
+            .lock()
+            .map(|failures| failures.clone())
+            .unwrap_or_default();
+        if !failures.is_empty() {
+            bail!(
+                "{} of {} blobs failed (first: {})",
+                failures.len(),
+                self.uploaded,
+                failures[0]
+            );
+        }
+        let files = self.plan.into_files();
+        let release = Release {
+            release: release_id(&files),
+            created: now_seconds(),
+            files,
+        };
+        if let Some(previous) = current_release(&self.config)?
+            && previous.release == release.release
+        {
+            return Ok(PublishSummary {
+                release: release.release.clone(),
+                files: release.files.len(),
+                uploaded_blobs: 0,
+                skipped_blobs: release.files.len(),
+                pointer_written: false,
+                bytes_uploaded: 0,
+                elapsed_ms: self.started.elapsed().as_millis(),
+            });
+        }
+        write_release(&release, &self.config)?;
+        Ok(PublishSummary {
+            release: release.release.clone(),
+            files: release.files.len(),
+            uploaded_blobs: self.uploaded,
+            skipped_blobs: release.files.len().saturating_sub(self.uploaded),
+            pointer_written: true,
+            bytes_uploaded: self.uploaded_bytes,
+            elapsed_ms: self.started.elapsed().as_millis(),
+        })
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct PublishSummary {
     pub release: String,
@@ -308,7 +537,6 @@ pub fn publish(release: &Release, dir: &Path, config: &Config) -> Result<Publish
     }
 
     let (bucket, credentials) = config.s3()?;
-    let agent = agent();
     let existing: HashSet<String> = previous
         .as_ref()
         .map(|release| {
@@ -327,7 +555,24 @@ pub fn publish(release: &Release, dir: &Path, config: &Config) -> Result<Publish
         .collect();
 
     upload_blobs(&bucket, &credentials, dir, config, &pending)?;
+    write_release(release, config)?;
 
+    Ok(PublishSummary {
+        release: release.release.clone(),
+        files: release.files.len(),
+        uploaded_blobs: pending.len(),
+        skipped_blobs: release.files.len() - pending.len(),
+        pointer_written: true,
+        bytes_uploaded: pending.iter().map(|file| file.bytes).sum(),
+        elapsed_ms: started.elapsed().as_millis(),
+    })
+}
+
+/// Write the immutable manifest, then the pointer. The pointer goes last so a
+/// half-published release never serves.
+fn write_release(release: &Release, config: &Config) -> Result<()> {
+    let (bucket, credentials) = config.s3()?;
+    let agent = agent();
     let manifest_key = config.key(&format!("manifests/{}.json", release.release));
     put_bytes(
         &bucket,
@@ -345,16 +590,7 @@ pub fn publish(release: &Release, dir: &Path, config: &Config) -> Result<Publish
         &serde_json::to_vec(&pointer(release))?,
         "application/json; charset=utf-8",
     )?;
-
-    Ok(PublishSummary {
-        release: release.release.clone(),
-        files: release.files.len(),
-        uploaded_blobs: pending.len(),
-        skipped_blobs: release.files.len() - pending.len(),
-        pointer_written: true,
-        bytes_uploaded: pending.iter().map(|file| file.bytes).sum(),
-        elapsed_ms: started.elapsed().as_millis(),
-    })
+    Ok(())
 }
 
 fn upload_blobs(
@@ -527,5 +763,35 @@ mod tests {
         );
         assert_eq!(content_type("_redirects"), "application/octet-stream");
         assert_eq!(content_type("fonts/x.woff2"), "font/woff2");
+    }
+
+    #[test]
+    fn blob_plan_skips_known_blobs_and_keeps_one_entry_per_path() {
+        let mut existing = HashSet::new();
+        existing.insert(sha256_hex(b"shared"));
+        let mut plan = BlobPlan::with_existing(existing);
+
+        // A blob the current release already has is not uploaded again.
+        assert_eq!(plan.record("a.html", b"shared"), None);
+        // New content is uploaded once, even when a second page shares it.
+        let fresh = plan.record("b.html", b"<h1>b</h1>").unwrap();
+        assert_eq!(fresh, sha256_hex(b"<h1>b</h1>"));
+        assert_eq!(plan.record("c.html", b"<h1>b</h1>"), None);
+        // Re-emitting a path replaces its entry instead of duplicating it.
+        plan.record("c.html", b"<h1>c</h1>");
+
+        let files = plan.into_files();
+        assert_eq!(files.len(), 3);
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a.html", "b.html", "c.html"]
+        );
+        let c = files.iter().find(|file| file.path == "c.html").unwrap();
+        assert_eq!(c.sha256, sha256_hex(b"<h1>c</h1>"));
+        assert_eq!(c.content_type, "text/html; charset=utf-8");
+        assert_eq!(files.iter().find(|f| f.path == "a.html").unwrap().bytes, 6);
     }
 }

@@ -120,9 +120,10 @@ service uses the same image with `HIRAETH_ROLE=soak`. Static HTML/JSON is
 published as content-addressed releases by `edge-publish` through Cloudflare; the Worker in `cloudflare/`
 serves it from the `site/` prefix of the R2 bucket on `hiraeth.meillaya.com`,
 and `/api/*`, `/admin/*`, `/ops`, `/health`, `/ready`, and `/covers/cache/*`
-route to the Rust origin. With `HIRAETH_STATIC_MODE=r2` the origin exports to a
-staging tree, uploads it, and deletes it instead of keeping the ~110 MB tree in
-the container.
+route to the Rust origin. With `HIRAETH_STATIC_MODE=r2` the origin streams the
+render straight into the edge release (`export_site_into` into an
+`edge::ReleaseSink`): each page is hashed and uploaded as it is produced, so no
+~126 MB staging tree is ever written to the container volume.
 
 Required env: `HIRAETH_DB_PATH`, `HIRAETH_BASE_URL`, admin/ops BasicAuth
 credentials, `FETCHD_URL`/`FETCHD_TOKEN`, `FETCHD_MANIFESTS_DIR`, `OBSCURA_BIN`,

@@ -1136,18 +1136,12 @@ fn export_site_in_child(
 /// Export and publish an edge release in a child process, so the render heap
 /// dies with it. The child prints a JSON summary; the parent only stamps the
 /// result and keeps serving.
-fn edge_publish_in_child(
-    db: &std::path::Path,
-    site: &std::path::Path,
-    base_url: &str,
-) -> Result<serde_json::Value> {
+fn edge_publish_in_child(db: &std::path::Path, base_url: &str) -> Result<serde_json::Value> {
     let exe = std::env::current_exe().context("find the hiraeth binary")?;
     let output = std::process::Command::new(&exe)
         .arg("edge-publish")
         .arg("--db")
         .arg(db)
-        .arg("--site")
-        .arg(site)
         .arg("--base-url")
         .arg(base_url)
         .output()
@@ -1163,36 +1157,82 @@ fn edge_publish_in_child(
     Ok(serde_json::from_str(stdout.trim()).unwrap_or(serde_json::Value::Null))
 }
 
-/// Render the catalogue, publish an immutable release to R2, and delete the
-/// local tree. Called by the `all` process as a child and available by hand.
+/// Bridges the renderer's sink to the edge release builder.
+struct EdgeSink(hiraeth_edge::ReleaseSink);
+
+impl hiraeth_server::SiteSink for EdgeSink {
+    fn put(&mut self, path: &str, bytes: &[u8]) -> Result<()> {
+        self.0.add(path, bytes)
+    }
+}
+
+/// `--dry-run` renders into this instead of the bucket, so the streaming export
+/// can be checked (and timed) without touching the live release. It builds the
+/// manifest too, which prints the release id the publish would create.
+struct CountingSink {
+    plan: hiraeth_edge::BlobPlan,
+    bytes: u64,
+}
+
+impl CountingSink {
+    fn new() -> Self {
+        Self {
+            plan: hiraeth_edge::BlobPlan::with_existing(std::collections::HashSet::new()),
+            bytes: 0,
+        }
+    }
+}
+
+impl hiraeth_server::SiteSink for CountingSink {
+    fn put(&mut self, path: &str, bytes: &[u8]) -> Result<()> {
+        self.plan.record(path, bytes);
+        self.bytes += bytes.len() as u64;
+        Ok(())
+    }
+}
+
+/// Render the catalogue straight into an immutable release: every page is
+/// hashed and uploaded as it is produced, so no staging tree is ever written to
+/// the container volume. Called by the `all` process as a child (the render
+/// heap dies with it) and available by hand.
 fn edge_publish_command(args: &[String]) -> Result<()> {
     let db = option(args, "--db")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_DB));
-    let site = option(args, "--site")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var("HIRAETH_SITE").ok().map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("tmp/site.publish"));
     let base_url = option(args, "--base-url")
         .or_else(|| std::env::var("HIRAETH_BASE_URL").ok())
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "https://hiraeth.meillaya.com".to_string());
     let started = Instant::now();
-    let exported =
-        hiraeth_server::export_site(&db, &site, &base_url).context("export the static site")?;
-    let release = hiraeth_edge::release_from_dir(&site).context("build the edge release")?;
-    let config = hiraeth_edge::Config::from_env()?;
-    let published =
-        hiraeth_edge::publish(&release, &site, &config).context("publish the edge release")?;
-    if !flag(args, "--keep-site") {
-        let _ = std::fs::remove_dir_all(&site);
+    if flag(args, "--dry-run") {
+        let mut sink = CountingSink::new();
+        let exported = hiraeth_server::export_site_into(&db, &base_url, &mut sink)
+            .context("render the static site")?;
+        let files = sink.plan.into_files();
+        println!(
+            "{}",
+            serde_json::to_string(&json!({
+                "export": exported,
+                "dry_run": true,
+                "release": hiraeth_edge::release_id(&files),
+                "files": files.len(),
+                "bytes": sink.bytes,
+                "elapsed_ms": started.elapsed().as_millis(),
+            }))?
+        );
+        return Ok(());
     }
+    let config = hiraeth_edge::Config::from_env()?;
+    let mut sink = EdgeSink(hiraeth_edge::ReleaseSink::open(&config).context("open the release")?);
+    let exported = hiraeth_server::export_site_into(&db, &base_url, &mut sink)
+        .context("export the static site")?;
+    let published = sink.0.finish().context("publish the edge release")?;
     println!(
         "{}",
         serde_json::to_string(&json!({
             "export": exported,
-            "release": release.release,
-            "files": release.files.len(),
+            "release": published.release,
+            "files": published.files,
             "published": published,
             "elapsed_ms": started.elapsed().as_millis(),
         }))?
@@ -1246,9 +1286,8 @@ fn all_command(args: &[String]) -> Result<()> {
             let unchanged =
                 std::fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp.as_str());
             if unchanged {
-                // A restart with the same image and database: the edge copy is
-                // current, so skip the export and its page cache entirely.
-                let _ = std::fs::remove_dir_all(&site);
+                // A restart with the same binary, base URL, and database: the
+                // edge already serves this content, so skip the whole publish.
                 println!(
                     "{}",
                     serde_json::to_string(&json!({
@@ -1262,8 +1301,7 @@ fn all_command(args: &[String]) -> Result<()> {
                 // the manifest are in R2, so a failure keeps the previous
                 // release serving (the Worker falls back to this origin only
                 // for a miss).
-                let published = edge_publish_in_child(&db, &site, &base_url);
-                let _ = std::fs::remove_dir_all(&site);
+                let published = edge_publish_in_child(&db, &base_url);
                 match published {
                     Ok(summary) => {
                         let _ = std::fs::write(&stamp_path, &stamp);
@@ -1393,7 +1431,7 @@ fn spawn_export_refresh(
                 let stamp_path = PathBuf::from(format!("{}.publish.stamp", site.display()));
                 let stamp_value = site_publish_stamp(&db, &base_url);
                 let started = std::time::Instant::now();
-                match edge_publish_in_child(&db, &site, &base_url) {
+                match edge_publish_in_child(&db, &base_url) {
                     Ok(summary) => {
                         let _ = std::fs::write(&stamp_path, &stamp_value);
                         last_stamp = stamp;
@@ -1507,8 +1545,16 @@ fn binary_stamp() -> String {
 /// What the edge copy corresponds to: the binary (the renderer) and the
 /// canonical URL. A restart with the same values skips the export; content
 /// changes are still published by the refresh loop's database stamp.
-fn site_publish_stamp(_db: &std::path::Path, base_url: &str) -> String {
-    format!("{}\n{}\n", binary_stamp(), base_url)
+/// What the published release must reflect: the binary, the public base URL,
+/// and the database state. Including the database matters: a data change that
+/// lands before a restart used to leave the boot publish skipped and the edge
+/// serving the previous release until the next refresh.
+fn site_publish_stamp(db: &std::path::Path, base_url: &str) -> String {
+    let (db_len, db_modified, wal_len, wal_modified) = database_stamp(db);
+    format!(
+        "{}\n{base_url}\n{db_len}\n{db_modified}\n{wal_len}\n{wal_modified}\n",
+        binary_stamp()
+    )
 }
 
 fn soak_command(args: &[String]) -> Result<()> {
@@ -1845,7 +1891,7 @@ fn usage() {
            hiraeth export-site  [--db <sqlite-file>] [--out <dir>] [--base-url <url>]\n\
            hiraeth publish-plan --previous <manifest> --current <manifest>\n\
            hiraeth publish-local --dir <site> --target <live-dir>\n\
-           hiraeth edge-publish [--db <path>] [--site <dir>] [--base-url <url>] [--keep-site]\n\
+           hiraeth edge-publish [--db <path>] [--base-url <url>] [--dry-run]\n\
            hiraeth edge-rollback --release <id>\n\
            hiraeth r2-create-bucket\n\
            hiraeth job-enqueue --kind <kind> [--payload <json>] [--db <sqlite-file>]\n\

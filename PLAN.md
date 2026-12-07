@@ -229,7 +229,8 @@ Deliverables:
   disk-tree publisher with parallel blob upload, retry, dedupe against the
   current manifest, manifest upload, atomic pointer write; rollback command.
 - CLI: `hiraeth edge-publish --db <db> --base-url <url>` (export to a staging
-  tree, publish, delete) and `all` uses it in `HIRAETH_STATIC_MODE=r2`.
+  tree, publish, delete; superseded by the Stage 2 streaming sink) and `all`
+  uses it in `HIRAETH_STATIC_MODE=r2`.
 - Worker: pointer/manifest/blob resolution, `_redirects`, 304s, security
   headers; origin fallback preserved; `EDGE_SECRET` support (Stage 3 use).
 - Tests: Rust unit tests for release id/diff/manifest; `node --test`
@@ -385,7 +386,7 @@ writes; Postgres reverses the cutover.
 |---|---|---|
 | 0 — baseline | done | §1 audit (measured memory, publish, DB, build, topology) |
 | 1 — versioned releases | **done** | release `0ae4f98c…`: 7,652 files, 7,650 blobs uploaded, 2 blobs deduplicated, manifest + pointer written; first publish 129.9 s (export 7.0 s, upload 115.6 s); `edge-rollback` re-pointed with 0 uploads; 3 Rust tests + 14 Worker tests; Worker CI job |
-| 2 — streaming export | next | the disk export still writes ~126 MB in the origin; its page cache spikes until the next stamp-skip restart |
+| 2 — streaming export | **done** | `export_site_into` + `edge::ReleaseSink`: the render streams into the release, no staging tree. Streaming and disk exports of the same DB produce the identical release id (`eadc4d0d…`, 7,652 files, 112,680,700 bytes); render 1.0–1.1 s locally; blobs upload while pages render |
 | 3 — edge cache/lockdown | **done (lockdown + audit hardening)** | origin 403 direct, `/ready` 200, edge 200; open-proxy/secret rotation, fail-closed gate, static-path guard, redirect/404/405 hardening; asset hashing and the public-API edge cache are pending |
 | 4 — repo/build | pending | cargo-chef, separate fetchd image, server module split, Worker CI deploy |
 | 5 — DB roles | research complete, implementation gated | Litestream 0.5.19 → R2; phase-1 gate is `journal_mode=DELETE` before serving a follow replica |
