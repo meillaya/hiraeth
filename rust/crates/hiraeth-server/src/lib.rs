@@ -1016,7 +1016,12 @@ async fn health() -> Json<Value> {
 }
 
 async fn ready(State(state): State<AppState>) -> impl IntoResponse {
-    let site_ready = state.site.join("index.html").is_file();
+    // In `r2` static mode the rendered tree lives in the bucket behind the
+    // edge Worker, not in this container; the database is the readiness gate.
+    let remote_static = std::env::var("HIRAETH_STATIC_MODE")
+        .map(|value| value.trim().eq_ignore_ascii_case("r2"))
+        .unwrap_or(false);
+    let site_ready = remote_static || state.site.join("index.html").is_file();
     let fetchd_configured = std::env::var("FETCHD_URL")
         .ok()
         .is_some_and(|value| !value.trim().is_empty());
@@ -1045,6 +1050,7 @@ async fn ready(State(state): State<AppState>) -> impl IntoResponse {
             "status": if ready { "ready" } else { "unavailable" },
             "db": db_ready,
             "site": site_ready,
+            "static": if remote_static { "r2" } else { "local" },
             "fetchd_configured": fetchd_configured,
             "admin_configured": admin_configured,
         })),
@@ -6149,7 +6155,7 @@ pub fn publish_r2(
 ) -> Result<Value> {
     let started = Instant::now();
     let manifest: Value = serde_json::from_slice(&std::fs::read(site.join("site-manifest.json"))?)?;
-    let endpoint = endpoint.parse()?;
+    let endpoint: url::Url = endpoint.parse()?;
     let bucket_name: &'static str = Box::leak(bucket_name.to_string().into_boxed_str());
     let region: &'static str = Box::leak(region.to_string().into_boxed_str());
     let bucket = Bucket::new(endpoint, UrlStyle::Path, bucket_name, region)?;
@@ -6186,6 +6192,90 @@ pub fn publish_r2(
         "signed_urls": signed,
         "uploaded": uploaded,
         "dry_run": dry_run,
+        "elapsed_ms": started.elapsed().as_millis(),
+    }))
+}
+
+/// Upload the export in parallel, without the per-object HEAD verification.
+///
+/// This is the boot/refresh path: the whole tree has to be in R2 before the
+/// local copy is deleted, and waiting on 7,600 sequential round trips would
+/// push the service past its health-check window.
+pub fn publish_r2_parallel(
+    site: &FsPath,
+    endpoint: &str,
+    bucket_name: &str,
+    access_key: &str,
+    secret_key: &str,
+    region: &str,
+    prefix: &str,
+    workers: usize,
+) -> Result<Value> {
+    let started = Instant::now();
+    let manifest: Value = serde_json::from_slice(&std::fs::read(site.join("site-manifest.json"))?)?;
+    let files: Vec<String> = manifest["files"]
+        .as_array()
+        .map(|files| {
+            files
+                .iter()
+                .filter_map(|file| file["path"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let total = files.len();
+    let endpoint: url::Url = endpoint.parse()?;
+    let bucket_name: &'static str = Box::leak(bucket_name.to_string().into_boxed_str());
+    let region: &'static str = Box::leak(region.to_string().into_boxed_str());
+    let prefix = prefix.trim_matches('/').to_string();
+    let index = AtomicUsize::new(0);
+    let uploaded = AtomicUsize::new(0);
+    let failures = Mutex::new(Vec::<String>::new());
+    let workers = workers.clamp(1, 64).min(total.max(1));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let at = index.fetch_add(1, Ordering::Relaxed);
+                    if at >= total {
+                        break;
+                    }
+                    let path = &files[at];
+                    let upload = (|| -> Result<()> {
+                        let bucket =
+                            Bucket::new(endpoint.clone(), UrlStyle::Path, bucket_name, region)?;
+                        let credentials = Credentials::new(access_key, secret_key);
+                        let key = format!("{prefix}/{path}");
+                        let put = bucket.put_object(Some(&credentials), &key);
+                        let url = put.sign(Duration::from_secs(3600));
+                        let bytes = std::fs::read(site.join(path))?;
+                        let mime = content_type(&site.join(path));
+                        ureq::put(url.as_str())
+                            .header("Content-Type", mime)
+                            .send(&bytes[..])?;
+                        Ok(())
+                    })();
+                    match upload {
+                        Ok(()) => {
+                            uploaded.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(error) => failures.lock().unwrap().push(format!("{path}: {error}")),
+                    }
+                }
+            });
+        }
+    });
+    let failures = failures.into_inner().unwrap_or_default();
+    if !failures.is_empty() {
+        anyhow::bail!(
+            "{} of {total} R2 uploads failed (first: {})",
+            failures.len(),
+            failures[0]
+        );
+    }
+    Ok(json!({
+        "files": total,
+        "uploaded": uploaded.load(Ordering::Relaxed),
+        "workers": workers,
         "elapsed_ms": started.elapsed().as_millis(),
     }))
 }

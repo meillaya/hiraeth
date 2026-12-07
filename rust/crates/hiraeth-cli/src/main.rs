@@ -1151,6 +1151,22 @@ fn export_site_in_child(
     Ok(serde_json::from_str(stdout.trim()).unwrap_or(serde_json::Value::Null))
 }
 
+/// Upload an exported tree to the edge bucket (`site/` prefix). The Worker in
+/// `cloudflare/worker.mjs` serves it; the origin keeps no local copy.
+fn publish_site_r2(dir: &std::path::Path) -> Result<serde_json::Value> {
+    let endpoint =
+        std::env::var("R2_ENDPOINT").context("R2_ENDPOINT is required to publish the site")?;
+    let bucket = std::env::var("R2_BUCKET").context("R2_BUCKET is required to publish the site")?;
+    let access = std::env::var("R2_ACCESS_KEY_ID")
+        .context("R2_ACCESS_KEY_ID is required to publish the site")?;
+    let secret = std::env::var("R2_SECRET_ACCESS_KEY")
+        .context("R2_SECRET_ACCESS_KEY is required to publish the site")?;
+    let region = std::env::var("R2_REGION").unwrap_or_else(|_| "auto".to_string());
+    hiraeth_server::publish_r2_parallel(
+        dir, &endpoint, &bucket, &access, &secret, &region, "site", 24,
+    )
+}
+
 /// Single-process production mode: export the static tree, run the canonical
 /// worker loop in a background thread, and serve the read paths. This is the
 /// deployment shape for a SQLite volume that can only be mounted by one
@@ -1171,33 +1187,70 @@ fn all_command(args: &[String]) -> Result<()> {
         .or_else(|| std::env::var("HIRAETH_BASE_URL").ok())
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "https://hiraeth.up.railway.app".to_string());
+    // `r2` means the edge Worker serves the export from the bucket; the origin
+    // renders only the dynamic pages and never keeps a static tree in memory.
+    let publish_site = std::env::var("HIRAETH_STATIC_MODE")
+        .map(|value| value.trim().eq_ignore_ascii_case("r2"))
+        .unwrap_or(false);
 
     if !flag(args, "--skip-export") {
         let started = std::time::Instant::now();
-        let staging = PathBuf::from(format!("{}.boot", site.display()));
-        let previous = PathBuf::from(format!("{}.previous", site.display()));
-        let summary = export_site_in_child(&db, &staging, &base_url)
-            .context("export the static site before serving")?;
-        if previous.exists() {
+        if publish_site {
+            let staging = PathBuf::from(format!("{}.publish", site.display()));
+            let summary = export_site_in_child(&db, &staging, &base_url)
+                .context("export the static site for the edge")?;
+            // A failed publish must not take the site down: the edge Worker
+            // falls back to this origin's dynamic renderer for misses.
+            let published = publish_site_r2(&staging);
+            let _ = std::fs::remove_dir_all(&staging);
+            // Static delivery is the edge's job now; drop the local tree so
+            // its page cache is not charged to this container.
+            let _ = std::fs::remove_dir_all(&site);
+            match published {
+                Ok(published) => println!(
+                    "{}",
+                    serde_json::to_string(&json!({
+                        "event": "startup.publish",
+                        "site": site.display().to_string(),
+                        "elapsed_ms": started.elapsed().as_millis(),
+                        "summary": summary,
+                        "published": published,
+                    }))?
+                ),
+                Err(error) => eprintln!(
+                    "{}",
+                    serde_json::to_string(&json!({
+                        "event": "startup.publish.error",
+                        "error": error.to_string(),
+                    }))?
+                ),
+            }
+        } else {
+            let staging = PathBuf::from(format!("{}.boot", site.display()));
+            let previous = PathBuf::from(format!("{}.previous", site.display()));
+            let summary = export_site_in_child(&db, &staging, &base_url)
+                .context("export the static site before serving")?;
+            if previous.exists() {
+                let _ = std::fs::remove_dir_all(&previous);
+            }
+            if site.exists() {
+                std::fs::rename(&site, &previous).context("stage the previous site")?;
+            }
+            std::fs::rename(&staging, &site).context("swap in the boot site")?;
             let _ = std::fs::remove_dir_all(&previous);
+            // The export child released its pages before exiting; a second pass
+            // catches files that were still in writeback and are now clean.
+            hiraeth_server::release_export_cache(&site);
+            println!(
+                "{}",
+                serde_json::to_string(&json!({
+                    "event": "startup.export",
+                    "site": site.display().to_string(),
+                    "elapsed_ms": started.elapsed().as_millis(),
+                    "summary": summary,
+                }))?
+            );
         }
-        if site.exists() {
-            std::fs::rename(&site, &previous).context("stage the previous site")?;
-        }
-        std::fs::rename(&staging, &site).context("swap in the boot site")?;
-        let _ = std::fs::remove_dir_all(&previous);
-        // The export child released its pages before exiting; a second pass
-        // catches files that were still in writeback and are now clean.
-        hiraeth_server::release_export_cache(&site);
-        println!(
-            "{}",
-            serde_json::to_string(&json!({
-                "event": "startup.export",
-                "site": site.display().to_string(),
-                "elapsed_ms": started.elapsed().as_millis(),
-                "summary": summary,
-            }))?
-        );
     }
 
     let mut worker_args = vec!["--db".to_string(), db.display().to_string()];
@@ -1243,7 +1296,13 @@ fn all_command(args: &[String]) -> Result<()> {
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(900);
     if refresh_seconds > 0 {
-        spawn_export_refresh(db.clone(), site.clone(), base_url.clone(), refresh_seconds);
+        spawn_export_refresh(
+            db.clone(),
+            site.clone(),
+            base_url.clone(),
+            refresh_seconds,
+            publish_site,
+        );
     }
     hiraeth_server::serve_blocking(db, site, port)
 }
@@ -1251,7 +1310,13 @@ fn all_command(args: &[String]) -> Result<()> {
 /// Atomically refresh the static export on a fixed interval. The live tree is
 /// only swapped after the next tree is complete; a failed refresh leaves the
 /// previous export serving.
-fn spawn_export_refresh(db: PathBuf, site: PathBuf, base_url: String, interval_seconds: u64) {
+fn spawn_export_refresh(
+    db: PathBuf,
+    site: PathBuf,
+    base_url: String,
+    interval_seconds: u64,
+    publish: bool,
+) {
     std::thread::spawn(move || {
         // The database file and its WAL change whenever a write commits, so an
         // idle worker does not need a re-export (and its transient memory) at
@@ -1261,6 +1326,50 @@ fn spawn_export_refresh(db: PathBuf, site: PathBuf, base_url: String, interval_s
             std::thread::sleep(std::time::Duration::from_secs(interval_seconds.max(60)));
             let stamp = database_stamp(&db);
             if stamp == last_stamp {
+                continue;
+            }
+            if publish {
+                let staging = PathBuf::from(format!("{}.publish", site.display()));
+                let started = std::time::Instant::now();
+                match export_site_in_child(&db, &staging, &base_url) {
+                    Ok(summary) => match publish_site_r2(&staging) {
+                        Ok(published) => {
+                            let _ = std::fs::remove_dir_all(&staging);
+                            last_stamp = stamp;
+                            println!(
+                                "{}",
+                                serde_json::to_string(&json!({
+                                    "event": "export.publish",
+                                    "elapsed_ms": started.elapsed().as_millis(),
+                                    "summary": summary,
+                                    "published": published,
+                                }))
+                                .unwrap_or_default()
+                            );
+                        }
+                        Err(error) => {
+                            let _ = std::fs::remove_dir_all(&staging);
+                            eprintln!(
+                                "{}",
+                                serde_json::to_string(&json!({
+                                    "event": "export.publish.error",
+                                    "error": error.to_string(),
+                                }))
+                                .unwrap_or_default()
+                            );
+                        }
+                    },
+                    Err(error) => {
+                        eprintln!(
+                            "{}",
+                            serde_json::to_string(&json!({
+                                "event": "export.publish.error",
+                                "error": error.to_string(),
+                            }))
+                            .unwrap_or_default()
+                        );
+                    }
+                }
                 continue;
             }
             let next = PathBuf::from(format!("{}.next", site.display()));

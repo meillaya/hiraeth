@@ -596,6 +596,7 @@ dependencies = [
  "time",
  "tokio",
  "ureq",
+ "url",
  "uuid",
  "zstd",
 ]

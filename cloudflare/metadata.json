@@ -1,0 +1,1 @@
+{"main_module":"worker.mjs","compatibility_date":"2026-12-01","bindings":[{"type":"r2_bucket","name":"BUCKET","bucket_name":"hiraeth-covers"}]}
