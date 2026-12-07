@@ -10,6 +10,7 @@ on:
       - "bench/**"
       - "scripts/**"
       - "Dockerfile"
+      - "Dockerfile.fetchd"
       - "cloudflare/**"
       - ".github/workflows/rust.yml"
   pull_request:
@@ -20,6 +21,7 @@ on:
       - "bench/**"
       - "scripts/**"
       - "Dockerfile"
+      - "Dockerfile.fetchd"
       - "cloudflare/**"
       - ".github/workflows/rust.yml"
   workflow_dispatch:
@@ -123,3 +125,26 @@ jobs:
         with:
           node-version: 24
       - run: node --test cloudflare/worker.test.mjs
+
+  images:
+    name: Images (web, fetchd)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the web image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: false
+          cache-from: type=gha,scope=web
+          cache-to: type=gha,mode=max,scope=web
+      - name: Build the fetchd image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.fetchd
+          push: false
+          cache-from: type=gha,scope=fetchd
+          cache-to: type=gha,mode=max,scope=fetchd

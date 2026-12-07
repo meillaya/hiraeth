@@ -131,10 +131,13 @@ trade artwork, and a publish-stable 7,624-page export.
 
 ## Deployment
 
-`Dockerfile` builds one image used by both services: `HIRAETH_ROLE=all` for the
-app (SQLite volume, web + worker + export) and `HIRAETH_ROLE=fetchd` for the
-private fetch service. A 7-day soak probe uses the same image with
-`HIRAETH_ROLE=soak`. The previous Phoenix worker, Python sidecar, and Postgres
+`Dockerfile` builds the web image (`hiraeth all`: SQLite volume, web + worker +
+export). `Dockerfile.fetchd` builds the private fetch service (`hiraeth-fetchd`
+plus Obscura); the fetchd service selects it with
+`RAILWAY_DOCKERFILE_PATH=Dockerfile.fetchd`, so the public image has no browser
+binary. Both use `cargo-chef`, so dependency layers are cached and a code-only
+change rebuilds just the workspace crates. A 7-day soak probe uses the web image
+with `HIRAETH_ROLE=soak`. The previous Phoenix worker, Python sidecar, and Postgres
 service are decommissioned; a logical Postgres backup is retained outside the
 runtime. Required environment:
 
@@ -160,6 +163,32 @@ serves content-addressed releases under `site/` from R2 on
 `/ops`, `/covers/*`, `/health` and `/ready` to the Rust origin, and falls back
 to the origin's dynamic renderer for pages the export does not contain. See
 `cloudflare/README.md` for the binding and domain setup.
+
+### Deploy checklist
+
+1. `cd rust && cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace --locked`
+2. `node --test cloudflare/worker.test.mjs`
+3. Push `main`; Railway builds the image and the boot publish streams the new
+   release to R2 (unchanged content: ~4 s, zero uploads; changed content: the
+   full diff, pointer written last).
+4. Worker changes deploy through the Workers script API **with the
+   `EDGE_SECRET` binding in the upload metadata** (`cloudflare/README.md`);
+   re-read the bindings afterwards.
+5. Check: `https://hiraeth.meillaya.com/` 200, `/api/v1/books` 200 (second call
+   `x-hiraeth-cache: hit`), `/admin` 401, direct origin 403, `/ready` 200.
+6. Railway memory should be ~60 MB warm, ~8–11 MB when the DB pages are
+   reclaimed while idle; a publish peak stays under ~100 MB. Above that, check
+   `railway logs -s web -e production -d` for `startup.publish` and
+   `export.publish` timings.
+7. Roll back a release with `hiraeth edge-rollback --release <id>` (one pointer
+   write, no uploads); roll back code by redeploying the previous image.
+8. Reclaim R2 with `hiraeth edge-gc --keep 5` (dry run; add `--apply` once the
+   plan looks right).
+
+Budgets: export HTML ≤ 110 MB and 7,624 pages, `catalog.json` ≤ 1.2 MB, public
+JS ≤ 40,000 B raw, binary ≤ 12 MB (CI asserts the first four; `bench/budgets.toml`
+records the rest). Alerts are not wired to a provider yet: the ops page
+(`/ops`) and Railway metrics are the current signals.
 
 No Elixir, Python, Node, Postgres, Oban, LiveView, or ImageMagick runtime
 remains in the production path.

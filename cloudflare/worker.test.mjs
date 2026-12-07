@@ -321,6 +321,53 @@ test("does not cache non-GET or non-API proxy traffic", async () => {
 	assert.equal(cacheStore.size, 0);
 });
 
+test("rate limits a client that hammers the API", async () => {
+	const headers = { "cf-connecting-ip": "203.0.113.7" };
+	for (let index = 0; index < 120; index += 1) {
+		const response = await worker.fetch(
+			new Request(`https://site.test/api/v1/books?page=${index}`, { headers }),
+			env(),
+			{},
+		);
+		assert.equal(response.status, 200, `request ${index}`);
+	}
+	const limited = await worker.fetch(
+		new Request("https://site.test/api/v1/books?page=121", { headers }),
+		env(),
+		{},
+	);
+	assert.equal(limited.status, 429);
+	assert.ok(Number(limited.headers.get("retry-after")) >= 1);
+	assert.equal(limited.headers.get("cache-control"), "no-store");
+});
+
+test("rate limits admin attempts more tightly than the API", async () => {
+	const headers = { "cf-connecting-ip": "198.51.100.9" };
+	for (let index = 0; index < 30; index += 1) {
+		await worker.fetch(new Request("https://site.test/admin", { headers }), env(), {});
+	}
+	const limited = await worker.fetch(
+		new Request("https://site.test/admin", { headers }),
+		env(),
+		{},
+	);
+	assert.equal(limited.status, 429);
+});
+
+test("a different client is not affected by another client's budget", async () => {
+	const noisy = { "cf-connecting-ip": "203.0.113.7" };
+	const quiet = { "cf-connecting-ip": "192.0.2.44" };
+	for (let index = 0; index < 121; index += 1) {
+		await worker.fetch(new Request("https://site.test/api/v1/books", { headers: noisy }), env(), {});
+	}
+	const response = await worker.fetch(
+		new Request("https://site.test/api/v1/books", { headers: quiet }),
+		env(),
+		{},
+	);
+	assert.equal(response.status, 200);
+});
+
 test("strips upstream infrastructure headers from proxied responses", async () => {
 	globalThis.fetch = async () =>
 		new Response("ok", {

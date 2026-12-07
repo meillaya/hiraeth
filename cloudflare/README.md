@@ -103,6 +103,15 @@ Proxied responses also drop upstream infrastructure headers: `server`,
 `x-powered-by`, `via`, `x-railway-edge`, `x-railway-request-id`, and
 `x-hikari-trace`.
 
+## Rate limiting
+
+Each Worker isolate keeps a one-minute fixed window per client
+(`cf-connecting-ip`): 120 requests on `/api/*` and 30 on `/admin*` and `/ops*`;
+over budget returns `429` with `Retry-After` and `cache-control: no-store`.
+Static pages are not counted. This is a per-isolate stopgap: the durable control
+is a Cloudflare WAF rate-limiting rule, which needs an API token with zone
+firewall permissions (the current token cannot manage rulesets).
+
 ## Tests
 
 ```sh

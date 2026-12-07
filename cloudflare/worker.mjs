@@ -18,6 +18,16 @@ const POINTER_TTL_MS = 30_000;
 const REDIRECT_CODES = new Set([301, 302, 303, 307, 308]);
 const API_CACHE_SECONDS = 30;
 
+// Per-isolate abuse guard. Cloudflare WAF rate limiting is the durable control;
+// this stops a single client from hammering the origin through one isolate.
+const RATE_WINDOW_MS = 60_000;
+const RATE_LIMITS = {
+	api: 120,
+	admin: 30,
+};
+const RATE_MAX_CLIENTS = 4096;
+const rateBuckets = new Map();
+
 // Upstream infrastructure headers are not part of the public contract.
 const STRIPPED_HEADERS = [
 	"server",
@@ -67,6 +77,45 @@ const releases = new Map();
 export function resetCache() {
 	state = { release: null, files: null, redirects: null, checkedAt: 0 };
 	releases.clear();
+	rateBuckets.clear();
+}
+
+function rateTier(path) {
+	if (
+		path === "/admin" ||
+		path.startsWith("/admin/") ||
+		path === "/ops" ||
+		path.startsWith("/ops/")
+	) {
+		return "admin";
+	}
+	if (path === "/api" || path.startsWith("/api/")) return "api";
+	return null;
+}
+
+/// Returns the seconds to retry after when the client is over its budget.
+function rateLimited(request, path) {
+	const tier = rateTier(path);
+	if (!tier) return 0;
+	const client =
+		request.headers.get("cf-connecting-ip") ||
+		request.headers.get("x-real-ip") ||
+		"unknown";
+	const key = `${tier}:${client}`;
+	const now = Date.now();
+	const bucket = rateBuckets.get(key);
+	if (!bucket || bucket.resetAt <= now) {
+		if (rateBuckets.size >= RATE_MAX_CLIENTS) {
+			for (const [stale, value] of rateBuckets) {
+				if (value.resetAt <= now) rateBuckets.delete(stale);
+			}
+		}
+		rateBuckets.set(key, { count: 1, resetAt: now + RATE_WINDOW_MS });
+		return 0;
+	}
+	bucket.count += 1;
+	if (bucket.count <= RATE_LIMITS[tier]) return 0;
+	return Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
 }
 
 function isProxied(path) {
@@ -307,6 +356,10 @@ export default {
 		if (path === null) return plain(400, "bad path");
 
 		if (isProxied(path)) {
+			const retryAfter = rateLimited(request, path);
+			if (retryAfter > 0) {
+				return plain(429, "too many requests", { "retry-after": String(retryAfter) });
+			}
 			const key = apiCacheKey(request, path);
 			if (!key || typeof caches === "undefined") return proxy(request, env);
 			return cachedProxy(request, env, ctx, key);

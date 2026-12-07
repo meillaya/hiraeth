@@ -117,9 +117,11 @@ node scripts/qa/rust/browser_qa.js --base-url http://127.0.0.1:4000
 
 ## DEPLOYMENT
 
-`Dockerfile` builds one image for both services: `HIRAETH_ROLE=all` runs
-`hiraeth all` (export + worker + serve, one SQLite writer), and
-`HIRAETH_ROLE=fetchd` runs the private fetch service. An optional 7-day `soak`
+`Dockerfile` builds the web image (`hiraeth all`: export + worker + serve, one
+SQLite writer). `Dockerfile.fetchd` builds the private fetch service image
+(`hiraeth-fetchd` + Obscura); the fetchd Railway service selects it with
+`RAILWAY_DOCKERFILE_PATH=Dockerfile.fetchd`, so the public image carries no
+browser binary. Both use `cargo-chef` so dependency layers cache across builds. An optional 7-day `soak`
 service uses the same image with `HIRAETH_ROLE=soak`. Static HTML/JSON is
 published as content-addressed releases by `edge-publish` through Cloudflare; the Worker in `cloudflare/`
 serves it from the `site/` prefix of the R2 bucket on `hiraeth.meillaya.com`,
