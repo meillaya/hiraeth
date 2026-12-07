@@ -256,7 +256,26 @@ Deliverables:
   cgroup file cache does not grow by more than 8 MB from the export; publish
   time ≤ 90 s cold / ≤ 5 s unchanged; sampled pages byte-identical; full test
   suite and CI corpus gate unchanged.
-- Rollback: set `HIRAETH_STATIC_MODE=r2-disk` (the Stage 1 path).
+
+Delivered in `04cad50` (2026-12-07):
+
+- `hiraeth_server::SiteSink` with `DiskSink` (QA, static-first mode) and
+  `export_site_into`; `export_site` is now a thin disk wrapper that adds
+  `site-manifest.json` and releases the tree's page cache.
+- `hiraeth_edge::ReleaseSink`: hashes each file as it is rendered, dedupes the
+  blob against the current release, uploads through a bounded 16-worker pool
+  (queue 64), and writes the manifest and pointer only after every queued blob
+  has landed. `BlobPlan` keeps one manifest entry per path and is unit tested.
+- `hiraeth edge-publish` streams (no `--site`); `--dry-run` renders and prints
+  the release id/bytes without touching the bucket. The boot stamp now includes
+  the database/WAL state.
+- Acceptance met: streaming and disk exports of the same database produced the
+  identical release id (`eadc4d0d…`, 7,652 files, 112,680,700 bytes); the
+  production boot publish took **3,472 ms** (render 2,880 ms), uploaded **0
+  blobs** because the pointer already served that release, and wrote no tree;
+  page cache stayed flat (59 MB current, no publish-time growth); workspace
+  tests/clippy/fmt pass.
+- Rollback: redeploy the previous image (`72968dc`), which stages the tree.
 
 ### Stage 3 — Edge caching, hashed assets, origin lockdown
 - Asset hashing in the renderer (CSS/JS names carry a content hash), immutable

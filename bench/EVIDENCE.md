@@ -507,3 +507,33 @@ thumbs, and related rows.
 - The `opt-level = 3` A/B build was 13,583,424 B (over the 12 MB binary budget)
   and showed no consistent p95 improvement, so the `"s"` profile was kept
   (8,286,912 B).
+
+### Stage 2 — streaming export (2026-12-07)
+
+The r2 publish path used to write a staging tree, build the release from it, and
+delete it. The tree's pages stay in the container's cgroup file cache, which is
+the number Railway meters. `export_site_into` now renders into a `SiteSink`;
+`edge::ReleaseSink` hashes each page as it is produced, dedupes the blob against
+the current release, queues it to a bounded 16-worker uploader, and only then
+writes the manifest and swaps the pointer.
+
+- Equality check: a disk export (`hiraeth export-site --db tmp/prod-migrated.db
+  --out tmp/exp-disk --base-url https://hiraeth.meillaya.com`) and a streaming
+  render (`hiraeth edge-publish --db tmp/prod-migrated.db --base-url
+  https://hiraeth.meillaya.com --dry-run`) of the same database produced the
+  identical release id `eadc4d0d20fbcbfad2cba270cb36865ab27b6536b899fdb53b0316bc62746f78`,
+  with 7,652 files and 112,680,700 bytes. Content is unchanged; only the tree
+  is gone (the disk export wrote 126 MB to the volume).
+- Render cost: streaming dry run 1,097 ms wall (1,075 ms export, 7,624 pages,
+  109,016,615 B HTML), max child RSS 88 MB, which the export child releases on
+  exit.
+- Boot stamp: `site_publish_stamp` now includes the database/WAL size and
+  mtime, so a data change that lands before a restart republishes instead of
+  skipping to the previous release.
+- Production after the deploy (`04cad50`, deployment `231d0f23`): the boot
+  publish ran the streaming path in **3,472 ms** total (render 2,880 ms,
+  7,624 pages), 7,652 files, release `eadc4d0d…`, **0 blobs uploaded / 0 bytes**
+  because the pointer already served that release (byte-identical content), and
+  `pointer_written: false`. No staging tree was written; memory stayed at
+  **59 MB** with no publish-time page-cache growth. The previous image's publish
+  of the same content took 129.9 s and wrote a 126 MB tree.
