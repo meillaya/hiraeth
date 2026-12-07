@@ -1483,15 +1483,11 @@ fn binary_stamp() -> String {
         .unwrap_or_default()
 }
 
-/// What the edge copy corresponds to: the database, the binary (the renderer),
-/// and the canonical URL. A restart with the same values skips the export.
-fn site_publish_stamp(db: &std::path::Path, base_url: &str) -> String {
-    format!(
-        "{:?}\n{}\n{}\n",
-        database_stamp(db),
-        binary_stamp(),
-        base_url
-    )
+/// What the edge copy corresponds to: the binary (the renderer) and the
+/// canonical URL. A restart with the same values skips the export; content
+/// changes are still published by the refresh loop's database stamp.
+fn site_publish_stamp(_db: &std::path::Path, base_url: &str) -> String {
+    format!("{}\n{}\n", binary_stamp(), base_url)
 }
 
 fn soak_command(args: &[String]) -> Result<()> {
