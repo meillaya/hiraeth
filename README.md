@@ -5,7 +5,8 @@ pure-Rust runtime: one SQLite database, one web/API process, one worker, and a
 private fetch service. Imports stay provenance-aware, and missing data stays
 visible instead of being filled in.
 
-Live: <https://hiraeth.up.railway.app>
+Live: <https://hiraeth.meillaya.com> (static pages from R2 through a Cloudflare
+Worker; <https://hiraeth.up.railway.app> is the dynamic origin)
 
 ## Architecture
 
@@ -139,15 +140,25 @@ runtime. Required environment:
 
 - `HIRAETH_DB_PATH` — SQLite file on the persistent volume.
 - `HIRAETH_BASE_URL` — canonical origin for sitemap/robots.
-- `HIRAETH_SITE` — static export directory (`/data/site` in the image).
-- `HIRAETH_STATIC_FIRST` — serve the static export first (default true).
+- `HIRAETH_SITE` — staging path for the export (`/data/site` in the image).
+- `HIRAETH_STATIC_MODE` — `local` (serve the export from the volume) or `r2`
+  (publish it to the edge bucket and delete it; production).
+- `HIRAETH_STATIC_FIRST` — serve a local export first (default true; `false`
+  in `r2` mode, where the origin renders only dynamic pages).
 - `HIRAETH_READ_CONNECTIONS` — read-only SQLite pool size (default 4).
 - `HIRAETH_ADMIN_USERNAME` / `HIRAETH_ADMIN_PASSWORD` — admin console.
 - `HIRAETH_OPS_USERNAME` / `HIRAETH_OPS_PASSWORD` — ops/audit.
 - `FETCHD_URL` / `FETCHD_TOKEN` — worker → fetchd HMAC.
 - `FETCHD_MANIFESTS_DIR`, `OBSCURA_BIN` — fetchd.
 - `R2_ENDPOINT`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`,
-  `R2_REGION` — optional durable cover/static publish store.
+  `R2_REGION` — the bucket `publish-r2` writes (covers, and the static `site/`
+  prefix in `r2` mode).
+
+Static delivery is the edge's job: the Cloudflare Worker in `cloudflare/`
+serves `site/` from R2 on `hiraeth.meillaya.com`, proxies `/api/*`, `/admin/*`,
+`/ops`, `/covers/*`, `/health` and `/ready` to the Rust origin, and falls back
+to the origin's dynamic renderer for pages the export does not contain. See
+`cloudflare/README.md` for the binding and domain setup.
 
 No Elixir, Python, Node, Postgres, Oban, LiveView, or ImageMagick runtime
 remains in the production path.

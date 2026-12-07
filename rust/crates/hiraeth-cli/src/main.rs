@@ -1196,34 +1196,56 @@ fn all_command(args: &[String]) -> Result<()> {
     if !flag(args, "--skip-export") {
         let started = std::time::Instant::now();
         if publish_site {
-            let staging = PathBuf::from(format!("{}.publish", site.display()));
-            let summary = export_site_in_child(&db, &staging, &base_url)
-                .context("export the static site for the edge")?;
-            // A failed publish must not take the site down: the edge Worker
-            // falls back to this origin's dynamic renderer for misses.
-            let published = publish_site_r2(&staging);
-            let _ = std::fs::remove_dir_all(&staging);
-            // Static delivery is the edge's job now; drop the local tree so
-            // its page cache is not charged to this container.
-            let _ = std::fs::remove_dir_all(&site);
-            match published {
-                Ok(published) => println!(
+            let stamp_path = PathBuf::from(format!("{}.publish.stamp", site.display()));
+            let stamp = site_publish_stamp(&db, &base_url);
+            let unchanged =
+                std::fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp.as_str());
+            if unchanged {
+                // A restart with the same image and database: the edge copy is
+                // current, so skip the export and its page cache entirely.
+                let _ = std::fs::remove_dir_all(&site);
+                println!(
                     "{}",
                     serde_json::to_string(&json!({
-                        "event": "startup.publish",
+                        "event": "startup.publish.skip",
                         "site": site.display().to_string(),
-                        "elapsed_ms": started.elapsed().as_millis(),
-                        "summary": summary,
-                        "published": published,
                     }))?
-                ),
-                Err(error) => eprintln!(
-                    "{}",
-                    serde_json::to_string(&json!({
-                        "event": "startup.publish.error",
-                        "error": error.to_string(),
-                    }))?
-                ),
+                );
+            } else {
+                let staging = PathBuf::from(format!("{}.publish", site.display()));
+                let summary = export_site_in_child(&db, &staging, &base_url)
+                    .context("export the static site for the edge")?;
+                // A failed publish must not take the site down: the edge
+                // Worker falls back to this origin's dynamic renderer.
+                let published = publish_site_r2(&staging);
+                let _ = std::fs::remove_dir_all(&staging);
+                // Static delivery is the edge's job now; drop the local tree
+                // so its page cache is not charged to this container.
+                let _ = std::fs::remove_dir_all(&site);
+                match published {
+                    Ok(published) => {
+                        if published["failed"].as_u64().unwrap_or(0) == 0 {
+                            let _ = std::fs::write(&stamp_path, &stamp);
+                        }
+                        println!(
+                            "{}",
+                            serde_json::to_string(&json!({
+                                "event": "startup.publish",
+                                "site": site.display().to_string(),
+                                "elapsed_ms": started.elapsed().as_millis(),
+                                "summary": summary,
+                                "published": published,
+                            }))?
+                        );
+                    }
+                    Err(error) => eprintln!(
+                        "{}",
+                        serde_json::to_string(&json!({
+                            "event": "startup.publish.error",
+                            "error": error.to_string(),
+                        }))?
+                    ),
+                }
             }
         } else {
             let staging = PathBuf::from(format!("{}.boot", site.display()));
@@ -1330,11 +1352,16 @@ fn spawn_export_refresh(
             }
             if publish {
                 let staging = PathBuf::from(format!("{}.publish", site.display()));
+                let stamp_path = PathBuf::from(format!("{}.publish.stamp", site.display()));
+                let stamp_value = site_publish_stamp(&db, &base_url);
                 let started = std::time::Instant::now();
                 match export_site_in_child(&db, &staging, &base_url) {
                     Ok(summary) => match publish_site_r2(&staging) {
                         Ok(published) => {
                             let _ = std::fs::remove_dir_all(&staging);
+                            if published["failed"].as_u64().unwrap_or(0) == 0 {
+                                let _ = std::fs::write(&stamp_path, &stamp_value);
+                            }
                             last_stamp = stamp;
                             println!(
                                 "{}",
@@ -1446,6 +1473,25 @@ fn database_stamp(db: &std::path::Path) -> (u64, u128, u64, u128) {
     let wal = PathBuf::from(format!("{}-wal", db.display()));
     let (wal_len, wal_modified) = stamp(&wal);
     (db_len, db_modified, wal_len, wal_modified)
+}
+
+fn binary_stamp() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| std::fs::metadata(path).ok())
+        .map(|meta| format!("{}:{:?}", meta.len(), meta.modified().ok()))
+        .unwrap_or_default()
+}
+
+/// What the edge copy corresponds to: the database, the binary (the renderer),
+/// and the canonical URL. A restart with the same values skips the export.
+fn site_publish_stamp(db: &std::path::Path, base_url: &str) -> String {
+    format!(
+        "{:?}\n{}\n{}\n",
+        database_stamp(db),
+        binary_stamp(),
+        base_url
+    )
 }
 
 fn soak_command(args: &[String]) -> Result<()> {

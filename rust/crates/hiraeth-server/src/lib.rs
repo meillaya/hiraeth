@@ -6201,6 +6201,7 @@ pub fn publish_r2(
 /// This is the boot/refresh path: the whole tree has to be in R2 before the
 /// local copy is deleted, and waiting on 7,600 sequential round trips would
 /// push the service past its health-check window.
+#[allow(clippy::too_many_arguments)]
 pub fn publish_r2_parallel(
     site: &FsPath,
     endpoint: &str,
@@ -6230,51 +6231,75 @@ pub fn publish_r2_parallel(
     let index = AtomicUsize::new(0);
     let uploaded = AtomicUsize::new(0);
     let failures = Mutex::new(Vec::<String>::new());
-    let workers = workers.clamp(1, 64).min(total.max(1));
+    let workers = workers.clamp(1, 32).min(total.max(1));
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
+                // One pooled agent per worker keeps 7,600 uploads from opening
+                // 7,600 connections (and tripping the host's port guard).
+                let agent: ureq::Agent = ureq::Agent::config_builder()
+                    .timeout_global(Some(Duration::from_secs(120)))
+                    .build()
+                    .into();
+                let Ok(bucket) = Bucket::new(endpoint.clone(), UrlStyle::Path, bucket_name, region)
+                else {
+                    failures
+                        .lock()
+                        .unwrap()
+                        .push("cannot build the R2 bucket".to_string());
+                    return;
+                };
+                let credentials = Credentials::new(access_key, secret_key);
                 loop {
                     let at = index.fetch_add(1, Ordering::Relaxed);
                     if at >= total {
                         break;
                     }
                     let path = &files[at];
-                    let upload = (|| -> Result<()> {
-                        let bucket =
-                            Bucket::new(endpoint.clone(), UrlStyle::Path, bucket_name, region)?;
-                        let credentials = Credentials::new(access_key, secret_key);
-                        let key = format!("{prefix}/{path}");
+                    let Ok(bytes) = std::fs::read(site.join(path)) else {
+                        failures
+                            .lock()
+                            .unwrap()
+                            .push(format!("{path}: cannot read"));
+                        continue;
+                    };
+                    let mime = content_type(&site.join(path));
+                    let key = format!("{prefix}/{path}");
+                    let mut error = String::new();
+                    let mut done = false;
+                    for attempt in 1..=3u64 {
                         let put = bucket.put_object(Some(&credentials), &key);
                         let url = put.sign(Duration::from_secs(3600));
-                        let bytes = std::fs::read(site.join(path))?;
-                        let mime = content_type(&site.join(path));
-                        ureq::put(url.as_str())
+                        match agent
+                            .put(url.as_str())
                             .header("Content-Type", mime)
-                            .send(&bytes[..])?;
-                        Ok(())
-                    })();
-                    match upload {
-                        Ok(()) => {
-                            uploaded.fetch_add(1, Ordering::Relaxed);
+                            .send(&bytes[..])
+                        {
+                            Ok(_) => {
+                                done = true;
+                                break;
+                            }
+                            Err(failure) => {
+                                error = failure.to_string();
+                                std::thread::sleep(Duration::from_millis(200 * attempt));
+                            }
                         }
-                        Err(error) => failures.lock().unwrap().push(format!("{path}: {error}")),
+                    }
+                    if done {
+                        uploaded.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        failures.lock().unwrap().push(format!("{path}: {error}"));
                     }
                 }
             });
         }
     });
     let failures = failures.into_inner().unwrap_or_default();
-    if !failures.is_empty() {
-        anyhow::bail!(
-            "{} of {total} R2 uploads failed (first: {})",
-            failures.len(),
-            failures[0]
-        );
-    }
     Ok(json!({
         "files": total,
         "uploaded": uploaded.load(Ordering::Relaxed),
+        "failed": failures.len(),
+        "first_error": failures.first().cloned(),
         "workers": workers,
         "elapsed_ms": started.elapsed().as_millis(),
     }))

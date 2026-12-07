@@ -116,10 +116,15 @@ node scripts/qa/rust/browser_qa.js --base-url http://127.0.0.1:4000
 `hiraeth all` (export + worker + serve, one SQLite writer), and
 `HIRAETH_ROLE=fetchd` runs the private fetch service. An optional 7-day `soak`
 service uses the same image with `HIRAETH_ROLE=soak`. Static HTML/JSON is
-published from `publish-r2` through Cloudflare; `/api/*`, `/admin/*`, `/ops`,
-`/health`, `/ready`, and `/covers/cache/*` route to the Rust origin.
+published from `publish-r2` through Cloudflare; the Worker in `cloudflare/`
+serves it from the `site/` prefix of the R2 bucket on `hiraeth.meillaya.com`,
+and `/api/*`, `/admin/*`, `/ops`, `/health`, `/ready`, and `/covers/cache/*`
+route to the Rust origin. With `HIRAETH_STATIC_MODE=r2` the origin exports to a
+staging tree, uploads it, and deletes it instead of keeping the ~110 MB tree in
+the container.
 
 Required env: `HIRAETH_DB_PATH`, `HIRAETH_BASE_URL`, admin/ops BasicAuth
 credentials, `FETCHD_URL`/`FETCHD_TOKEN`, `FETCHD_MANIFESTS_DIR`, `OBSCURA_BIN`,
-and optional `R2_*` storage credentials. `/ready` requires the database and
-reports fetchd/auth/manifest checks.
+and `R2_*` storage credentials (the bucket is the static site). `/ready`
+requires the database and reports fetchd/auth/manifest checks; in `r2` mode the
+static tree is remote and does not gate readiness.
