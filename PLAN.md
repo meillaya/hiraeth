@@ -408,7 +408,7 @@ writes; Postgres reverses the cutover.
 | 0 — baseline | done | §1 audit (measured memory, publish, DB, build, topology) |
 | 1 — versioned releases | **done** | release `0ae4f98c…`: 7,652 files, 7,650 blobs uploaded, 2 blobs deduplicated, manifest + pointer written; first publish 129.9 s (export 7.0 s, upload 115.6 s); `edge-rollback` re-pointed with 0 uploads; 3 Rust tests + 14 Worker tests; Worker CI job |
 | 2 — streaming export | **done** | `export_site_into` + `edge::ReleaseSink`: the render streams into the release, no staging tree. Streaming and disk exports of the same DB produce the identical release id (`eadc4d0d…`, 7,652 files, 112,680,700 bytes); render 1.0–1.1 s locally; blobs upload while pages render |
-| 3 — edge cache/lockdown | **done (lockdown + audit hardening)** | origin 403 direct, `/ready` 200, edge 200; open-proxy/secret rotation, fail-closed gate, static-path guard, redirect/404/405 hardening; asset hashing and the public-API edge cache are pending |
+| 3 — edge cache/lockdown | **done (lockdown, API edge cache, header scrub)** | origin 403 direct, `/ready` 200, edge 200; open-proxy/secret rotation, fail-closed gate, static-path guard, redirect/404/405 hardening; anonymous `GET /api/v1/*` cached 30 s at the edge (`x-hiraeth-cache: miss` → `hit`, `no-store` on hits), authenticated requests bypass, upstream infra headers stripped; asset hashing and rate limiting/WAF remain |
 | 4 — repo/build | pending | cargo-chef, separate fetchd image, server module split, Worker CI deploy |
 | 5 — DB roles | research complete, implementation gated | Litestream 0.5.19 → R2; phase-1 gate is `journal_mode=DELETE` before serving a follow replica |
 | 6 — observability | pending | OTel/metrics, container budget in CI, alerts |

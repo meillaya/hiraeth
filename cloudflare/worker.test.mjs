@@ -53,9 +53,22 @@ function env(extra = {}, secret = "edge-secret") {
 }
 
 let calls;
+let cacheStore;
 beforeEach(() => {
 	resetCache();
 	calls = [];
+	cacheStore = new Map();
+	globalThis.caches = {
+		default: {
+			async match(key) {
+				const hit = cacheStore.get(key.url);
+				return hit ? hit.clone() : undefined;
+			},
+			async put(key, response) {
+				cacheStore.set(key.url, response.clone());
+			},
+		},
+	};
 	globalThis.fetch = async (request) => {
 		calls.push(request);
 		return new Response(`origin:${new URL(request.url).pathname}`, {
@@ -235,4 +248,83 @@ test("a proxied 404 is not cached", async () => {
 	);
 	assert.equal(response.status, 404);
 	assert.equal(response.headers.get("cache-control"), "no-store");
+});
+
+test("caches a public API GET and serves the second request from the edge", async () => {
+	const first = await worker.fetch(
+		new Request("https://site.test/api/v1/books?page_size=2"),
+		env(),
+	);
+	assert.equal(first.status, 200);
+	assert.equal(first.headers.get("x-hiraeth-cache"), "miss");
+	assert.match(first.headers.get("cache-control"), /max-age=30/);
+	assert.equal(first.headers.get("vary"), null);
+
+	const second = await worker.fetch(
+		new Request("https://site.test/api/v1/books?page_size=2"),
+		env(),
+	);
+	assert.equal(second.headers.get("x-hiraeth-cache"), "hit");
+	// The zone's browser TTL would otherwise apply to a Cache API hit, so a
+	// hit must tell clients not to keep catalogue JSON.
+	assert.equal(second.headers.get("cache-control"), "no-store");
+	assert.equal(await second.text(), "origin:/api/v1/books");
+	assert.equal(calls.length, 1);
+});
+
+test("does not cache an authenticated or cookie-bearing API request", async () => {
+	for (const headers of [{ authorization: "Bearer token" }, { cookie: "session=1" }]) {
+		calls = [];
+		await worker.fetch(new Request("https://site.test/api/v1/books", { headers }), env());
+		await worker.fetch(new Request("https://site.test/api/v1/books", { headers }), env());
+		assert.equal(calls.length, 2);
+	}
+});
+
+test("does not cache a no-store API response", async () => {
+	let origin = 0;
+	globalThis.fetch = async () =>
+		(origin += 1,
+		new Response("private", {
+			status: 200,
+			headers: { "cache-control": "no-store" },
+		}));
+	const response = await worker.fetch(new Request("https://site.test/api/v1/me"), env());
+	assert.equal(response.headers.get("x-hiraeth-cache"), null);
+	await worker.fetch(new Request("https://site.test/api/v1/me"), env());
+	assert.equal(origin, 2);
+});
+
+test("does not cache non-GET or non-API proxy traffic", async () => {
+	// Node's fetch requires `duplex` for a streamed body, so this POST carries
+	// none; the Worker itself forwards the body unchanged.
+	await worker.fetch(new Request("https://site.test/api/v1/books", { method: "POST" }), env());
+	await worker.fetch(new Request("https://site.test/admin"), env());
+	assert.equal(calls.length, 2);
+	assert.equal(cacheStore.size, 0);
+});
+
+test("strips upstream infrastructure headers from proxied responses", async () => {
+	globalThis.fetch = async () =>
+		new Response("ok", {
+			status: 200,
+			headers: {
+				server: "nginx",
+				"x-powered-by": "express",
+				"x-railway-edge": "yyz1",
+				"x-railway-request-id": "abc",
+				"x-hikari-trace": "trace",
+			},
+		});
+	const response = await worker.fetch(new Request("https://site.test/health"), env());
+	for (const name of [
+		"server",
+		"x-powered-by",
+		"x-railway-edge",
+		"x-railway-request-id",
+		"x-hikari-trace",
+	]) {
+		assert.equal(response.headers.get(name), null, name);
+	}
+	assert.equal(await response.text(), "ok");
 });

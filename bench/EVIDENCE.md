@@ -554,3 +554,23 @@ writes the manifest and swaps the pointer.
   Memory across the event: 59 MB at 15:21:12, 59 MB at 15:22:14 — the old
   content-change publish wrote the tree and spiked the metric; this one does
   not.
+
+### Stage 3 — API edge cache and header scrub (2026-12-07)
+
+- `node --test cloudflare/worker.test.mjs`: 24 pass (added cache hit/miss,
+  authenticated/cookie bypass, no-store bypass, non-GET/non-API bypass, and
+  infrastructure-header stripping).
+- Live: `/api/v1/books?limit=2` → first `x-hiraeth-cache: miss`,
+  `cache-control: public, max-age=30`; second `x-hiraeth-cache: hit`,
+  `cache-control: no-store`, `cf-cache-status: HIT`; after 45 s the entry is a
+  miss again (30 s TTL honoured). A request with `Authorization` never carries
+  the cache header; `POST /api/v1/books` → 405 through the edge.
+- Header scrub verified live: the proxied `/health` and `/api/v1` responses no
+  longer carry `server: railway-hikari`, `x-railway-edge`,
+  `x-railway-request-id`, or `x-hikari-trace`.
+- Edge behaviour held after the Worker redeploy: `/` 200, `/assets/css/app.css`
+  200, `_redirects` 301, `/admin` 401, origin direct 403, `/ready` 200.
+- The Worker was deployed via the Workers script API with the `EDGE_SECRET`
+  binding included in the same metadata (binding list re-read after upload:
+  `r2_bucket BUCKET`, `secret_text EDGE_SECRET`); the origin secret came from
+  `HIRAETH_EDGE_SECRET` on the service, so the two cannot drift.

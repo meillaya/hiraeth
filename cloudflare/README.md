@@ -77,6 +77,22 @@ The custom domain (`hiraeth.meillaya.com`, zone `meillaya.com`) is attached
 with the Workers domains API; `wrangler deploy` + the custom domain in the
 dashboard is equivalent.
 
+## API edge cache
+
+Anonymous `GET /api/v1/...` responses are cached in the Worker's cache for
+30 s. The cache key is the URL only; a request carrying `Authorization` or
+`Cookie` is never cached, and a response is stored only when it is a `200`
+without `set-cookie`, `content-encoding`, or `no-store`/`private`. The Worker
+drops `accept-encoding` on proxied requests so the origin returns identity
+bytes and the cached body is encoding independent; Cloudflare compresses to the
+client. Hits are served with `cache-control: no-store` — the zone's browser TTL
+(4 h) would otherwise let clients keep catalogue JSON — and both hits and
+misses carry `x-hiraeth-cache: hit|miss` for verification.
+
+Proxied responses also drop upstream infrastructure headers: `server`,
+`x-powered-by`, `via`, `x-railway-edge`, `x-railway-request-id`, and
+`x-hikari-trace`.
+
 ## Tests
 
 ```sh

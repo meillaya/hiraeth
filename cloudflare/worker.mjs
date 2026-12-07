@@ -16,6 +16,17 @@ const ORIGIN = "https://hiraeth.up.railway.app";
 const PREFIX = "site";
 const POINTER_TTL_MS = 30_000;
 const REDIRECT_CODES = new Set([301, 302, 303, 307, 308]);
+const API_CACHE_SECONDS = 30;
+
+// Upstream infrastructure headers are not part of the public contract.
+const STRIPPED_HEADERS = [
+	"server",
+	"x-powered-by",
+	"via",
+	"x-railway-edge",
+	"x-railway-request-id",
+	"x-hikari-trace",
+];
 
 const SECURITY_HEADERS = {
 	"content-security-policy":
@@ -169,6 +180,55 @@ function cacheControl(path) {
 		: "public, max-age=60, stale-while-revalidate=300";
 }
 
+function withoutHeaders(headers) {
+	const copy = new Headers(headers);
+	for (const name of STRIPPED_HEADERS) copy.delete(name);
+	return copy;
+}
+
+function rebuild(response, headers, status = response.status) {
+	const body = status === 204 || status === 304 ? null : response.body;
+	return new Response(body, { status, statusText: response.statusText, headers });
+}
+
+// Public, anonymous `GET /api/v1/...` responses may be cached for 30 s. A
+// request carrying credentials is never cached, and neither is a response that
+// says no-store, sets a cookie, or is not a plain 200.
+function apiCacheKey(request, path) {
+	if (request.method !== "GET") return null;
+	if (!path.startsWith("/api/v1/")) return null;
+	if (request.headers.has("authorization") || request.headers.has("cookie")) return null;
+	const url = new URL(request.url);
+	return new Request(`${url.origin}${url.pathname}${url.search}`, { method: "GET" });
+}
+
+async function cachedProxy(request, env, ctx, key) {
+	const cache = caches.default;
+	const hit = await cache.match(key);
+	if (hit) {
+		const headers = new Headers(hit.headers);
+		headers.set("x-hiraeth-cache", "hit");
+		// The zone's browser TTL (4 h) would otherwise apply to a Cache API
+		// hit; clients must never hold catalogue JSON that long.
+		headers.set("cache-control", "no-store");
+		return rebuild(hit, headers);
+	}
+	const response = await proxy(request, env);
+	if (response.status !== 200) return response;
+	const headers = new Headers(response.headers);
+	if (headers.has("content-encoding") || headers.has("set-cookie")) return response;
+	if (/(no-store|private)/i.test(headers.get("cache-control") ?? "")) return response;
+	headers.delete("vary");
+	headers.set("cache-control", `public, max-age=${API_CACHE_SECONDS}`);
+	const stored = new Response(response.body, { status: 200, headers });
+	const pending = cache.put(key, stored.clone());
+	if (ctx?.waitUntil) ctx.waitUntil(pending);
+	else await pending;
+	const miss = new Headers(headers);
+	miss.set("x-hiraeth-cache", "miss");
+	return rebuild(stored, miss);
+}
+
 async function proxy(request, env) {
 	const url = new URL(request.url);
 	const origin = new URL(env.ORIGIN_URL || ORIGIN);
@@ -187,6 +247,10 @@ async function proxy(request, env) {
 		"x-forwarded-host",
 		"x-forwarded-proto",
 		"x-real-ip",
+		// Ask the origin for identity bytes: the edge cache stores them, and
+		// Cloudflare compresses to the client. A response that still arrives
+		// encoded is never cached.
+		"accept-encoding",
 	]) {
 		headers.delete(header);
 	}
@@ -205,11 +269,11 @@ async function proxy(request, env) {
 		return plain(502, "origin unavailable");
 	}
 	if (response.status === 404 || response.status >= 500) {
-		const copy = new Headers(response.headers);
+		const copy = withoutHeaders(response.headers);
 		copy.set("cache-control", "no-store");
 		return new Response(response.body, { status: response.status, headers: copy });
 	}
-	return response;
+	return rebuild(response, withoutHeaders(response.headers));
 }
 
 function plain(status, message, extra = {}) {
@@ -233,14 +297,18 @@ function etagMatches(header, etag) {
 }
 
 export default {
-	async fetch(request, env) {
+	async fetch(request, env, ctx) {
 		const url = new URL(request.url);
 		const rawPath = url.pathname;
 		if (rawPath.startsWith("//")) return plain(400, "bad path");
 		const path = normalizePath(rawPath);
 		if (path === null) return plain(400, "bad path");
 
-		if (isProxied(path)) return proxy(request, env);
+		if (isProxied(path)) {
+			const key = apiCacheKey(request, path);
+			if (!key || typeof caches === "undefined") return proxy(request, env);
+			return cachedProxy(request, env, ctx, key);
+		}
 
 		if (request.method !== "GET" && request.method !== "HEAD") {
 			return plain(405, "method not allowed", { allow: "GET, HEAD" });
