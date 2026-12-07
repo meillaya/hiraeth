@@ -1243,6 +1243,21 @@ async fn ops_memory(
     if matches!(params.get("sweep").map(String::as_str), Some("1" | "true")) {
         release_tree_cache(&state.site);
     }
+    // `?reclaim=1` asks the cgroup to reclaim its inactive file pages. On the
+    // Railway volume fadvise is accepted but does not evict, so this is the
+    // fallback that actually frees the page cache the meter counts.
+    let mut reclaim = Value::Null;
+    if matches!(
+        params.get("reclaim").map(String::as_str),
+        Some("1" | "true")
+    ) {
+        let inactive = memory_stat("inactive_file");
+        let target = (inactive / 4 * 3).max(1);
+        reclaim = match std::fs::write("/sys/fs/cgroup/memory.reclaim", target.to_string()) {
+            Ok(()) => json!({ "target_bytes": target, "inactive_file_before": inactive }),
+            Err(error) => json!({ "error": error.to_string(), "inactive_file_before": inactive }),
+        };
+    }
     let mut rollup = serde_json::Map::new();
     if let Ok(text) = std::fs::read_to_string("/proc/self/smaps_rollup") {
         for line in text.lines() {
@@ -1294,6 +1309,8 @@ async fn ops_memory(
         StatusCode::OK,
         json!({
             "sweep_requested": matches!(params.get("sweep").map(String::as_str), Some("1" | "true")),
+            "reclaim_requested": matches!(params.get("reclaim").map(String::as_str), Some("1" | "true")),
+            "reclaim": reclaim,
             "sweep_seconds": std::env::var("HIRAETH_PAGE_CACHE_SWEEP_SECONDS").ok(),
             "site_bytes": tree_bytes(&state.site),
             "db_bytes": std::fs::metadata(&state.db_path).ok().map(|meta| meta.len()),
@@ -1320,6 +1337,22 @@ fn tree_bytes(dir: &FsPath) -> u64 {
         }
     }
     total
+}
+
+fn memory_stat(key: &str) -> u64 {
+    std::fs::read_to_string("/sys/fs/cgroup/memory.stat")
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                let (name, value) = line.split_once(' ')?;
+                if name == key {
+                    value.trim().parse::<u64>().ok()
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or(0)
 }
 
 async fn admin(State(state): State<AppState>, headers: HeaderMap) -> Response {
