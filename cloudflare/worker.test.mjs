@@ -189,3 +189,50 @@ test("no edge secret means no lockdown header", async () => {
 	await worker.fetch(new Request("https://site.test/api/v1/books"), env({}, null));
 	assert.equal(calls[0].headers.get("x-hiraeth-edge"), null);
 });
+
+test("refuses a protocol-relative path instead of proxying another host", async () => {
+	const response = await worker.fetch(new Request("https://site.test//example.test/x"), env());
+	assert.equal(response.status, 400);
+	assert.equal(calls.length, 0);
+});
+
+test("strips a client edge secret and forwarded headers", async () => {
+	await worker.fetch(
+		new Request("https://site.test/api/v1/books", {
+			headers: {
+				"x-hiraeth-edge": "attacker",
+				forwarded: "for=1.2.3.4",
+				"x-forwarded-host": "evil.test",
+			},
+		}),
+		env(),
+	);
+	assert.equal(calls[0].headers.get("x-hiraeth-edge"), "edge-secret");
+	assert.equal(calls[0].headers.get("forwarded"), null);
+	assert.equal(calls[0].headers.get("x-forwarded-host"), null);
+});
+
+test("rejects a non-GET static request", async () => {
+	const response = await worker.fetch(new Request("https://site.test/", { method: "POST" }), env());
+	assert.equal(response.status, 405);
+	assert.equal(response.headers.get("allow"), "GET, HEAD");
+});
+
+test("redirects carry the security and cache headers", async () => {
+	const response = await worker.fetch(new Request("https://site.test/old"), env());
+	assert.equal(response.status, 301);
+	assert.equal(response.headers.get("location"), "https://site.test/new");
+	assert.match(response.headers.get("cache-control"), /max-age=60/);
+	assert.match(response.headers.get("content-security-policy"), /default-src 'self'/);
+});
+
+test("a proxied 404 is not cached", async () => {
+	globalThis.fetch = async () =>
+		new Response("missing", { status: 404, headers: { "content-type": "text/plain" } });
+	const response = await worker.fetch(
+		new Request("https://site.test/contributors/jane"),
+		env(),
+	);
+	assert.equal(response.status, 404);
+	assert.equal(response.headers.get("cache-control"), "no-store");
+});

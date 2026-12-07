@@ -59,7 +59,7 @@ struct AppState {
     cache: Arc<Mutex<ResponseCache>>,
     static_first: bool,
     static_cache: Arc<Mutex<StaticResponseCache>>,
-    edge_secret: Option<String>,
+    edge_secrets: Vec<String>,
     base_url: String,
 }
 
@@ -405,6 +405,8 @@ pub async fn serve(db: PathBuf, site: PathBuf, port: u16) -> Result<()> {
     covers::boot_backfill(&db);
     // Static delivery is the production shape. An explicit false/0/no/off
     // keeps the old dynamic behaviour for debugging.
+    // Opt-in: serving files from the origin is a development convenience, not
+    // the production delivery path (the edge serves the release).
     let static_first_enabled = std::env::var("HIRAETH_STATIC_FIRST")
         .map(|value| {
             !matches!(
@@ -412,7 +414,7 @@ pub async fn serve(db: PathBuf, site: PathBuf, port: u16) -> Result<()> {
                 "false" | "0" | "no" | "off"
             )
         })
-        .unwrap_or(true);
+        .unwrap_or(false);
     // Container meters count the whole cgroup, so both caches are small by
     // default and tunable; 0 disables a cache entirely.
     let response_cache_bytes = env_bytes("HIRAETH_RESPONSE_CACHE_BYTES", 4 * 1024 * 1024);
@@ -451,10 +453,18 @@ pub async fn serve(db: PathBuf, site: PathBuf, port: u16) -> Result<()> {
         static_cache: Arc::new(Mutex::new(StaticResponseCache::with_budget(
             static_cache_bytes,
         ))),
-        edge_secret: std::env::var("HIRAETH_EDGE_SECRET")
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty()),
+        edge_secrets: {
+            let mut secrets = Vec::new();
+            for name in ["HIRAETH_EDGE_SECRET", "HIRAETH_EDGE_SECRET_PREVIOUS"] {
+                if let Ok(value) = std::env::var(name) {
+                    let value = value.trim();
+                    if !value.is_empty() {
+                        secrets.push(value.to_string());
+                    }
+                }
+            }
+            secrets
+        },
         base_url,
     };
 
@@ -563,9 +573,11 @@ async fn static_first(
         return next.run(request).await;
     }
     let decoded = percent_decode(path.trim_start_matches('/'));
-    if decoded
-        .split('/')
-        .any(|segment| segment == ".." || segment.contains('\0'))
+    if decoded.starts_with('/')
+        || decoded.contains('\\')
+        || decoded
+            .split('/')
+            .any(|segment| segment == ".." || segment.contains('\0'))
     {
         return next.run(request).await;
     }
@@ -575,6 +587,18 @@ async fn static_first(
     } else if file.is_dir() || file.extension().is_none() {
         file.push("index.html");
     }
+    // Resolve symlinks and refuse anything outside the rendered tree, so an
+    // encoded absolute path or a hostile symlink cannot read the host.
+    let (Ok(root), Ok(canonical)) = (
+        tokio::fs::canonicalize(&state.site).await,
+        tokio::fs::canonicalize(&file).await,
+    ) else {
+        return next.run(request).await;
+    };
+    if !canonical.starts_with(&root) {
+        return next.run(request).await;
+    }
+    let file = canonical;
     let cache_key = file.to_string_lossy().to_string();
     if let Some((body, etag, content_type, gzipped)) = state
         .static_cache
@@ -631,18 +655,36 @@ fn release_file_cache(fd: std::os::fd::RawFd) {
 /// Disabled when `HIRAETH_EDGE_SECRET` is unset, so local dev and staging work
 /// without a secret.
 async fn edge_gate(State(state): State<AppState>, request: Request<Body>, next: Next) -> Response {
-    let Some(secret) = state.edge_secret.as_deref() else {
-        return next.run(request).await;
-    };
     let path = request.uri().path();
     if path == "/health" || path == "/ready" {
+        return next.run(request).await;
+    }
+    if state.edge_secrets.is_empty() {
+        // Edge delivery without a secret is a misconfiguration. Fail closed in
+        // that mode rather than exposing the origin; local development keeps
+        // working because it does not use `static_mode=r2`.
+        let production = std::env::var("HIRAETH_STATIC_MODE")
+            .map(|value| value.trim().eq_ignore_ascii_case("r2"))
+            .unwrap_or(false);
+        if production {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": "edge secret is not configured"})),
+            )
+                .into_response();
+        }
         return next.run(request).await;
     }
     let allowed = request
         .headers()
         .get("x-hiraeth-edge")
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| constant_time_eq(value.as_bytes(), secret.as_bytes()));
+        .is_some_and(|value| {
+            state
+                .edge_secrets
+                .iter()
+                .any(|secret| constant_time_eq(value.as_bytes(), secret.as_bytes()))
+        });
     if allowed {
         return next.run(request).await;
     }
@@ -1022,6 +1064,7 @@ fn not_found() -> (StatusCode, HeaderMap, Vec<u8>) {
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     (StatusCode::NOT_FOUND, headers, b"not found".to_vec())
 }
 
@@ -1054,12 +1097,6 @@ async fn ready(State(state): State<AppState>) -> impl IntoResponse {
         .map(|value| value.trim().eq_ignore_ascii_case("r2"))
         .unwrap_or(false);
     let site_ready = remote_static || state.site.join("index.html").is_file();
-    let fetchd_configured = std::env::var("FETCHD_URL")
-        .ok()
-        .is_some_and(|value| !value.trim().is_empty());
-    let admin_configured = std::env::var("HIRAETH_ADMIN_PASSWORD")
-        .ok()
-        .is_some_and(|value| !value.trim().is_empty());
     let db = state.db.clone();
     let result = tokio::task::spawn_blocking(move || {
         let conn = db.acquire().map_err(|_| "database lock poisoned")?;
@@ -1081,10 +1118,6 @@ async fn ready(State(state): State<AppState>) -> impl IntoResponse {
         Json(json!({
             "status": if ready { "ready" } else { "unavailable" },
             "db": db_ready,
-            "site": site_ready,
-            "static": if remote_static { "r2" } else { "local" },
-            "fetchd_configured": fetchd_configured,
-            "admin_configured": admin_configured,
         })),
     )
 }

@@ -258,28 +258,8 @@ fn publish_local_command(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn publish_r2_command(args: &[String]) -> Result<()> {
-    let dir = option(args, "--dir").context("missing --dir site")?;
-    let prefix = option(args, "--prefix").unwrap_or_else(|| "site".to_string());
-    let dry_run = flag(args, "--dry-run");
-    let endpoint = std::env::var("R2_ENDPOINT").context("R2_ENDPOINT is required")?;
-    let bucket = std::env::var("R2_BUCKET").context("R2_BUCKET is required")?;
-    let access = std::env::var("R2_ACCESS_KEY_ID").context("R2_ACCESS_KEY_ID is required")?;
-    let secret =
-        std::env::var("R2_SECRET_ACCESS_KEY").context("R2_SECRET_ACCESS_KEY is required")?;
-    let region = std::env::var("R2_REGION").unwrap_or_else(|_| "auto".to_string());
-    let summary = hiraeth_server::publish_r2(
-        std::path::Path::new(&dir),
-        &endpoint,
-        &bucket,
-        &access,
-        &secret,
-        &region,
-        &prefix,
-        dry_run,
-    )?;
-    println!("{}", serde_json::to_string_pretty(&summary)?);
-    Ok(())
+fn publish_r2_command(_args: &[String]) -> Result<()> {
+    bail!("publish-r2 is retired; use `hiraeth edge-publish` for content-addressed releases")
 }
 
 fn create_bucket_command() -> Result<()> {
@@ -1865,7 +1845,6 @@ fn usage() {
            hiraeth export-site  [--db <sqlite-file>] [--out <dir>] [--base-url <url>]\n\
            hiraeth publish-plan --previous <manifest> --current <manifest>\n\
            hiraeth publish-local --dir <site> --target <live-dir>\n\
-           hiraeth publish-r2 --dir <site> [--prefix site] [--dry-run]\n\
            hiraeth edge-publish [--db <path>] [--site <dir>] [--base-url <url>] [--keep-site]\n\
            hiraeth edge-rollback --release <id>\n\
            hiraeth r2-create-bucket\n\

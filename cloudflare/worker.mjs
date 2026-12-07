@@ -15,7 +15,7 @@
 const ORIGIN = "https://hiraeth.up.railway.app";
 const PREFIX = "site";
 const POINTER_TTL_MS = 30_000;
-const PROXY_PREFIXES = ["/api/", "/admin", "/ops", "/covers/", "/health", "/ready"];
+const REDIRECT_CODES = new Set([301, 302, 303, 307, 308]);
 
 const SECURITY_HEADERS = {
 	"content-security-policy":
@@ -59,13 +59,25 @@ export function resetCache() {
 }
 
 function isProxied(path) {
-	return PROXY_PREFIXES.some((prefix) => path === prefix || path.startsWith(prefix));
+	return (
+		path === "/health" ||
+		path === "/ready" ||
+		path === "/admin" ||
+		path.startsWith("/admin/") ||
+		path === "/ops" ||
+		path.startsWith("/ops/") ||
+		path === "/api" ||
+		path.startsWith("/api/") ||
+		path.startsWith("/covers/")
+	);
 }
 
-async function readJson(object) {
+async function readJson(object, limit = 4_000_000) {
 	if (!object) return null;
 	try {
-		return JSON.parse(await object.text());
+		const text = await object.text();
+		if (text.length > limit) return null;
+		return JSON.parse(text);
 	} catch {
 		return null;
 	}
@@ -75,8 +87,9 @@ function parseRedirects(text) {
 	const map = new Map();
 	for (const line of text.split("\n")) {
 		const [from, to, code] = line.trim().split(/\s+/);
-		if (!from?.startsWith("/") || !to?.startsWith("/")) continue;
-		const value = { to, code: code === "301" ? 301 : 302 };
+		if (!from?.startsWith("/") || !to?.startsWith("/") || to.startsWith("//")) continue;
+		const parsed = Number(code);
+		const value = { to, code: REDIRECT_CODES.has(parsed) ? parsed : 302 };
 		map.set(from, value);
 		map.set(from.replace(/\/+$/, ""), value);
 	}
@@ -158,44 +171,97 @@ function cacheControl(path) {
 
 async function proxy(request, env) {
 	const url = new URL(request.url);
-	const target = new URL(url.pathname + url.search, env.ORIGIN_URL || ORIGIN);
+	const origin = new URL(env.ORIGIN_URL || ORIGIN);
+	// The request path is attacker-controlled. A path beginning with `//` is
+	// protocol-relative to `new URL`, so pin the resolved origin: the edge
+	// must never connect to a host other than the origin, and in particular
+	// must never send the origin secret there.
+	const target = new URL(url.pathname + url.search, origin);
+	if (target.origin !== origin.origin) return plain(400, "bad path");
 	const headers = new Headers(request.headers);
-	headers.delete("host");
+	for (const header of [
+		"host",
+		"x-hiraeth-edge",
+		"forwarded",
+		"x-forwarded-for",
+		"x-forwarded-host",
+		"x-forwarded-proto",
+		"x-real-ip",
+	]) {
+		headers.delete(header);
+	}
 	if (env.EDGE_SECRET) headers.set("x-hiraeth-edge", env.EDGE_SECRET);
-	const init = { method: request.method, headers, redirect: "manual" };
+	const init = {
+		method: request.method,
+		headers,
+		redirect: "manual",
+		signal: AbortSignal.timeout(15_000),
+	};
 	if (request.method !== "GET" && request.method !== "HEAD") init.body = request.body;
-	return fetch(new Request(target, init));
+	let response;
+	try {
+		response = await fetch(new Request(target, init));
+	} catch {
+		return plain(502, "origin unavailable");
+	}
+	if (response.status === 404 || response.status >= 500) {
+		const copy = new Headers(response.headers);
+		copy.set("cache-control", "no-store");
+		return new Response(response.body, { status: response.status, headers: copy });
+	}
+	return response;
 }
 
-function plain(status, message) {
+function plain(status, message, extra = {}) {
 	return new Response(message, {
 		status,
-		headers: { ...SECURITY_HEADERS, "content-type": "text/plain; charset=utf-8" },
+		headers: {
+			...SECURITY_HEADERS,
+			"content-type": "text/plain; charset=utf-8",
+			"cache-control": "no-store",
+			...extra,
+		},
 	});
+}
+
+function etagMatches(header, etag) {
+	if (!header) return false;
+	return header
+		.split(",")
+		.map((value) => value.trim())
+		.some((value) => value === "*" || value.replace(/^W\//, "") === etag);
 }
 
 export default {
 	async fetch(request, env) {
 		const url = new URL(request.url);
 		const rawPath = url.pathname;
-
-		if (isProxied(rawPath)) {
-			try {
-				return await proxy(request, env);
-			} catch {
-				return plain(502, "origin unavailable");
-			}
-		}
-
+		if (rawPath.startsWith("//")) return plain(400, "bad path");
 		const path = normalizePath(rawPath);
 		if (path === null) return plain(400, "bad path");
 
-		const release = await loadRelease(env);
+		if (isProxied(path)) return proxy(request, env);
+
+		if (request.method !== "GET" && request.method !== "HEAD") {
+			return plain(405, "method not allowed", { allow: "GET, HEAD" });
+		}
+
+		let release;
+		try {
+			release = await loadRelease(env);
+		} catch {
+			return proxy(request, env);
+		}
 		if (!release.files) return proxy(request, env);
 
 		const rule =
 			release.redirects.get(path) ?? release.redirects.get(path.replace(/\/+$/, ""));
-		if (rule) return Response.redirect(new URL(rule.to, url.origin).toString(), rule.code);
+		if (rule) {
+			const headers = new Headers(SECURITY_HEADERS);
+			headers.set("location", new URL(rule.to, url.origin).toString());
+			headers.set("cache-control", "public, max-age=60, stale-while-revalidate=300");
+			return new Response(null, { status: rule.code, headers });
+		}
 
 		for (const candidate of candidates(path, url.searchParams.get("role"))) {
 			const file = release.files.get(candidate);
@@ -207,18 +273,14 @@ export default {
 			headers.set("etag", `"${file.sha256}"`);
 			headers.set("cache-control", cacheControl(candidate));
 			headers.set("vary", "Accept-Encoding");
-			const ifNoneMatch = request.headers.get("if-none-match");
-			if (ifNoneMatch && ifNoneMatch.replace(/^W\//, "") === `"${file.sha256}"`) {
+			const etag = `"${file.sha256}"`;
+			if (etagMatches(request.headers.get("if-none-match"), etag)) {
 				return new Response(null, { status: 304, headers });
 			}
 			const body = request.method === "HEAD" ? null : object.body;
 			return new Response(body, { status: 200, headers });
 		}
 
-		try {
-			return await proxy(request, env);
-		} catch {
-			return plain(502, "origin unavailable");
-		}
+		return proxy(request, env);
 	},
 };

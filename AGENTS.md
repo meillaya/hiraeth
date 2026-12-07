@@ -7,8 +7,8 @@ SQLite database holds the canonical work/edition graph; `hiraeth serve` owns the
 public pages, `/api/v1`, admin/ops, and the cover proxy; `hiraeth worker` owns
 canonical jobs, provider scheduling, covers, and export; `hiraeth-fetchd` is the
 private, HMAC-authenticated fetch/scrape boundary. Public delivery is
-static-first: `hiraeth export-site` renders the catalogue and `publish-r2`
-uploads only changed objects.
+static-first: `hiraeth export-site` renders the catalogue and `edge-publish`
+builds a content-addressed release, uploading only changed blobs.
 
 There is no Elixir/Phoenix/Ash, Python/FastAPI/Scrapling, Postgres, Oban,
 LiveView, Node runtime, or ImageMagick runtime. Browser CSS/JS, governed
@@ -116,7 +116,7 @@ node scripts/qa/rust/browser_qa.js --base-url http://127.0.0.1:4000
 `hiraeth all` (export + worker + serve, one SQLite writer), and
 `HIRAETH_ROLE=fetchd` runs the private fetch service. An optional 7-day `soak`
 service uses the same image with `HIRAETH_ROLE=soak`. Static HTML/JSON is
-published from `publish-r2` through Cloudflare; the Worker in `cloudflare/`
+published as content-addressed releases by `edge-publish` through Cloudflare; the Worker in `cloudflare/`
 serves it from the `site/` prefix of the R2 bucket on `hiraeth.meillaya.com`,
 and `/api/*`, `/admin/*`, `/ops`, `/health`, `/ready`, and `/covers/cache/*`
 route to the Rust origin. With `HIRAETH_STATIC_MODE=r2` the origin exports to a

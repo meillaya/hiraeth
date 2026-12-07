@@ -122,6 +122,8 @@ pub fn release_id(files: &[ReleaseFile]) -> String {
         hasher.update(file.path.as_bytes());
         hasher.update([0]);
         hasher.update(file.sha256.as_bytes());
+        hasher.update([0]);
+        hasher.update(file.content_type.as_bytes());
         hasher.update(b"\n");
     }
     hasher
@@ -481,6 +483,9 @@ mod tests {
         assert_eq!(release_id(&left), release_id(&right));
         let changed = vec![file("a.html", "1"), file("b.html", "3")];
         assert_ne!(release_id(&left), release_id(&changed));
+        let mut typed = left.clone();
+        typed[0].content_type = "font/woff2".to_string();
+        assert_ne!(release_id(&left), release_id(&typed));
         assert_eq!(release_id(&left).len(), 64);
     }
 

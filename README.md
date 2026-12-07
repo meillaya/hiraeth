@@ -92,7 +92,7 @@ rust/target/release/hiraeth export-site \
 rust/target/release/hiraeth publish-plan \
   --previous site-manifest.json --current export-g6/site-manifest.json
 
-rust/target/release/hiraeth publish-r2 --dir artifacts/qa/rust/export-g6 --prefix site
+rust/target/release/hiraeth edge-publish --site artifacts/qa/rust/export-g6
 ```
 
 The export is complete for the public route set (7,583 pages), carries hashed
@@ -151,7 +151,7 @@ runtime. Required environment:
 - `FETCHD_URL` / `FETCHD_TOKEN` — worker → fetchd HMAC.
 - `FETCHD_MANIFESTS_DIR`, `OBSCURA_BIN` — fetchd.
 - `R2_ENDPOINT`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`,
-  `R2_REGION` — the bucket `publish-r2` writes (covers, and the static `site/`
+  `R2_REGION` — the bucket `edge-publish` writes (covers and the content-addressed site releases)
   prefix in `r2` mode).
 
 Static delivery is the edge's job: the Cloudflare Worker in `cloudflare/`
