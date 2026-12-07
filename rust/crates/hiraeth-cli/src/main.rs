@@ -1117,6 +1117,40 @@ fn worker_command(args: &[String]) -> Result<()> {
     run_worker(args)
 }
 
+/// Run the static export in a child process.
+///
+/// Rendering the catalogue needs ~90 MB of scratch heap. Keeping that work in
+/// the long-lived server process leaves the allocator holding the arenas after
+/// every refresh, so the container's memory ratchets up by roughly the size of
+/// an export per cycle. The child exits as soon as the tree is written; the
+/// parent only swaps the finished directory into place.
+fn export_site_in_child(
+    db: &std::path::Path,
+    out: &std::path::Path,
+    base_url: &str,
+) -> Result<serde_json::Value> {
+    let exe = std::env::current_exe().context("find the hiraeth binary")?;
+    let output = std::process::Command::new(&exe)
+        .arg("export-site")
+        .arg("--db")
+        .arg(db)
+        .arg("--out")
+        .arg(out)
+        .arg("--base-url")
+        .arg(base_url)
+        .output()
+        .with_context(|| format!("run {} export-site", exe.display()))?;
+    if !output.status.success() {
+        bail!(
+            "export-site failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(serde_json::from_str(stdout.trim()).unwrap_or(serde_json::Value::Null))
+}
+
 /// Single-process production mode: export the static tree, run the canonical
 /// worker loop in a background thread, and serve the read paths. This is the
 /// deployment shape for a SQLite volume that can only be mounted by one
@@ -1142,7 +1176,7 @@ fn all_command(args: &[String]) -> Result<()> {
         let started = std::time::Instant::now();
         let staging = PathBuf::from(format!("{}.boot", site.display()));
         let previous = PathBuf::from(format!("{}.previous", site.display()));
-        let summary = hiraeth_server::export_site(&db, &staging, &base_url)
+        let summary = export_site_in_child(&db, &staging, &base_url)
             .context("export the static site before serving")?;
         if previous.exists() {
             let _ = std::fs::remove_dir_all(&previous);
@@ -1221,7 +1255,7 @@ fn spawn_export_refresh(db: PathBuf, site: PathBuf, base_url: String, interval_s
             let next = PathBuf::from(format!("{}.next", site.display()));
             let previous = PathBuf::from(format!("{}.previous", site.display()));
             let started = std::time::Instant::now();
-            let result = hiraeth_server::export_site(&db, &next, &base_url);
+            let result = export_site_in_child(&db, &next, &base_url);
             match result {
                 Ok(summary) => {
                     if previous.exists() {

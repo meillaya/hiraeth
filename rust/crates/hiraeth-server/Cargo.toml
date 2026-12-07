@@ -16,6 +16,7 @@ hiraeth-fetch = { path = "../hiraeth-fetch" }
 hiraeth-ingest = { path = "../hiraeth-ingest" }
 hiraeth-render = { path = "../hiraeth-render" }
 hiraeth-store = { path = "../hiraeth-store" }
+libc.workspace = true
 rusqlite.workspace = true
 rusty-s3.workspace = true
 serde.workspace = true

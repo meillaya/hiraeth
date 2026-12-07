@@ -30,6 +30,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
+    os::fd::AsRawFd,
     path::{Path as FsPath, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
@@ -79,8 +80,12 @@ impl ReadPool {
         for _ in 0..size {
             let conn = Connection::open(path)
                 .with_context(|| format!("open SQLite database {}", path.display()))?;
-            conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;")
-                .context("configure read-only connection")?;
+            // A small per-connection page cache keeps the read pool from
+            // holding tens of MiB of database pages for a catalogue this size.
+            conn.execute_batch(
+                "PRAGMA query_only = ON; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -512;",
+            )
+            .context("configure read-only connection")?;
             connections.push(Mutex::new(conn));
         }
         Ok(Self {
@@ -116,6 +121,7 @@ impl ReadPool {
 
 const RESPONSE_CACHE_TTL: Duration = Duration::from_secs(30);
 const RESPONSE_CACHE_MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(test)]
 const RESPONSE_CACHE_MAX_TOTAL_BYTES: usize = 33_554_432;
 
 #[derive(Clone)]
@@ -128,14 +134,21 @@ struct CachedResponse {
 struct ResponseCache {
     entries: HashMap<String, CachedResponse>,
     max_entries: usize,
+    max_total_bytes: usize,
     total_bytes: usize,
 }
 
 impl ResponseCache {
+    #[cfg(test)]
     fn new(max_entries: usize) -> Self {
+        Self::with_budget(max_entries, RESPONSE_CACHE_MAX_TOTAL_BYTES)
+    }
+
+    fn with_budget(max_entries: usize, max_total_bytes: usize) -> Self {
         Self {
             entries: HashMap::new(),
             max_entries,
+            max_total_bytes,
             total_bytes: 0,
         }
     }
@@ -151,7 +164,7 @@ impl ResponseCache {
 
     fn put(&mut self, key: String, bytes: bytes::Bytes) {
         self.remove(&key);
-        if bytes.len() > RESPONSE_CACHE_MAX_ENTRY_BYTES {
+        if bytes.len() > RESPONSE_CACHE_MAX_ENTRY_BYTES || self.max_total_bytes == 0 {
             return;
         }
         self.total_bytes = self.total_bytes.saturating_add(bytes.len());
@@ -183,9 +196,7 @@ impl ResponseCache {
         for key in expired {
             self.remove(&key);
         }
-        while self.entries.len() > self.max_entries
-            || self.total_bytes > RESPONSE_CACHE_MAX_TOTAL_BYTES
-        {
+        while self.entries.len() > self.max_entries || self.total_bytes > self.max_total_bytes {
             let Some(oldest) = self
                 .entries
                 .iter()
@@ -201,7 +212,16 @@ impl ResponseCache {
 
 const STATIC_CACHE_TTL: Duration = Duration::from_secs(60);
 const STATIC_CACHE_MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(test)]
 const STATIC_CACHE_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
+/// A byte budget from the environment (`0` disables the cache).
+fn env_bytes(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(default)
+}
 
 struct StaticEntry {
     raw: bytes::Bytes,
@@ -213,13 +233,20 @@ struct StaticEntry {
 
 struct StaticResponseCache {
     entries: HashMap<String, StaticEntry>,
+    max_total_bytes: usize,
     total_bytes: usize,
 }
 
 impl StaticResponseCache {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_budget(STATIC_CACHE_MAX_TOTAL_BYTES)
+    }
+
+    fn with_budget(max_total_bytes: usize) -> Self {
         Self {
             entries: HashMap::new(),
+            max_total_bytes,
             total_bytes: 0,
         }
     }
@@ -248,7 +275,7 @@ impl StaticResponseCache {
 
     fn put(&mut self, key: String, raw: bytes::Bytes, content_type: &'static str) {
         self.remove(&key);
-        if raw.len() > STATIC_CACHE_MAX_ENTRY_BYTES {
+        if raw.len() > STATIC_CACHE_MAX_ENTRY_BYTES || self.max_total_bytes == 0 {
             return;
         }
         let gzip = if raw.len() > 1024 {
@@ -292,7 +319,7 @@ impl StaticResponseCache {
         for key in expired {
             self.remove(&key);
         }
-        while self.total_bytes > STATIC_CACHE_MAX_TOTAL_BYTES {
+        while self.total_bytes > self.max_total_bytes {
             let Some(oldest) = self
                 .entries
                 .iter()
@@ -385,6 +412,10 @@ pub async fn serve(db: PathBuf, site: PathBuf, port: u16) -> Result<()> {
             )
         })
         .unwrap_or(true);
+    // Container meters count the whole cgroup, so both caches are small by
+    // default and tunable; 0 disables a cache entirely.
+    let response_cache_bytes = env_bytes("HIRAETH_RESPONSE_CACHE_BYTES", 4 * 1024 * 1024);
+    let static_cache_bytes = env_bytes("HIRAETH_STATIC_CACHE_BYTES", 8 * 1024 * 1024);
     let state = AppState {
         db: Arc::new(read_pool),
         db_path: db.clone(),
@@ -394,9 +425,14 @@ pub async fn serve(db: PathBuf, site: PathBuf, port: u16) -> Result<()> {
         cover_cache,
         cover_store,
         redirects: Arc::new(redirects),
-        cache: Arc::new(Mutex::new(ResponseCache::new(512))),
+        cache: Arc::new(Mutex::new(ResponseCache::with_budget(
+            512,
+            response_cache_bytes,
+        ))),
         static_first: static_first_enabled,
-        static_cache: Arc::new(Mutex::new(StaticResponseCache::new())),
+        static_cache: Arc::new(Mutex::new(StaticResponseCache::with_budget(
+            static_cache_bytes,
+        ))),
         base_url,
     };
 
@@ -524,7 +560,7 @@ async fn static_first(
     {
         return static_response(body, &etag, content_type, gzipped, is_head);
     }
-    let Ok(body) = tokio::fs::read(&file).await else {
+    let Ok(body) = read_static_file(&file).await else {
         return next.run(request).await;
     };
     let bytes = bytes::Bytes::from(body);
@@ -543,6 +579,28 @@ async fn static_first(
         None => (bytes.clone(), format!("\"{}\"", sha256_hex(&bytes)), false),
     };
     static_response(body, &etag, content_type, gzipped, is_head)
+}
+
+/// Read a static file, then hand its page cache back to the kernel.
+///
+/// Railway's memory metric is the container's cgroup usage, and file cache
+/// counts against it. A catalogue page is cheap to fault back in from the
+/// volume, so the served page does not need to stay resident.
+async fn read_static_file(path: &FsPath) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut body = Vec::new();
+    file.read_to_end(&mut body).await?;
+    release_file_cache(file.as_raw_fd());
+    Ok(body)
+}
+
+fn release_file_cache(fd: std::os::fd::RawFd) {
+    // DONTNEED only drops clean pages; static files are written and synced by
+    // the export, so there is nothing dirty to lose.
+    unsafe {
+        libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED);
+    }
 }
 
 fn static_response(
@@ -4761,12 +4819,49 @@ pub fn export_site(db_path: &FsPath, out: &FsPath, base_url: &str) -> Result<Val
         out.join("site-manifest.json"),
         serde_json::to_vec_pretty(&manifest)?,
     )?;
+    release_export_cache(out);
     Ok(json!({
         "pages": pages,
         "html_bytes": html_bytes,
         "manifest_files": manifest["files"].as_array().map(Vec::len).unwrap_or(0),
         "elapsed_ms": started.elapsed().as_millis(),
     }))
+}
+
+/// Drop the page cache of a freshly written export.
+///
+/// Railway's memory metric is the container's cgroup usage, so the ~100 MB a
+/// static export writes to the volume would otherwise stay charged to the
+/// service until the kernel reclaims it. `syncfs` flushes the files (DONTNEED
+/// only drops clean pages), then `POSIX_FADV_DONTNEED` releases them; later
+/// static reads fault pages back in on demand.
+pub fn release_export_cache(root: &FsPath) {
+    let Ok(dir) = std::fs::File::open(root) else {
+        return;
+    };
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::syncfs(dir.as_raw_fd());
+    }
+    release_dir_cache(root);
+}
+
+fn release_dir_cache(dir: &FsPath) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            release_dir_cache(&entry.path());
+        } else if kind.is_file()
+            && let Ok(file) = std::fs::File::open(entry.path())
+        {
+            release_file_cache(file.as_raw_fd());
+        }
+    }
 }
 
 struct ExportCorpus {
